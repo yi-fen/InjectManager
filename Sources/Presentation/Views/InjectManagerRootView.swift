@@ -1194,11 +1194,7 @@ private struct SourcesInventoryPage: View {
                 Section("远端搜索结果 · \(searchResults.count)") {
                     if searchResults.isEmpty { Text("远端软件源中没有匹配的 Package。") }
                     ForEach(searchResults) { package in
-                        NavigationLink { RepositoryPackageDetailPage(package: package, dpkgPackages: store.dpkgPackages, managedPackages: store.managedPackages,
-                            e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
-                            downloader: downloader, downloadDirectory: downloadDirectory, managedUpdateWorkflow: managedUpdateWorkflow,
-                            onInstall: onInstall, onUninstall: onUninstall,
-                            onManagedMutation: { await load() }) } label: {
+                        NavigationLink { packageDetailPage(for: package) } label: {
                             RepositoryPackageRow(package: package)
                         }
                     }
@@ -1231,19 +1227,7 @@ private struct SourcesInventoryPage: View {
                             repository: repository,
                             packageCount: packages.filter { $0.repositoryID == repository.id }.count,
                             refreshAvailable: refreshService != nil,
-                            destination: {
-                                RepositoryCategoriesPage(repository: repository, packages: packages, catalog: catalog,
-                                    refreshService: refreshService, downloader: downloader, downloadDirectory: downloadDirectory,
-                                    onCatalogMutation: onCatalogMutation,
-                                    detailBuilder: { package in RepositoryPackageDetailPage(package: package,
-                                        dpkgPackages: store.dpkgPackages, managedPackages: store.managedPackages,
-                                        e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
-                                        downloader: downloader, downloadDirectory: downloadDirectory,
-                                        managedUpdateWorkflow: managedUpdateWorkflow,
-                                        onInstall: onInstall, onUninstall: onUninstall,
-                                        onManagedMutation: { await load() }) },
-                                    onRefresh: { await refresh(repository) })
-                            },
+                            destination: { repositoryCategoriesPage(for: repository) },
                             onToggleEnabled: { Task { await setEnabled(repository, !repository.isEnabled) } },
                             onEdit: { editingRepository = repository; showingEditor = true },
                             onRefresh: { Task { await refresh(repository) } },
@@ -1265,6 +1249,34 @@ private struct SourcesInventoryPage: View {
             Button("删除", role: .destructive) { if let item = repositoryPendingDelete { Task { await remove(item) } } }
             Button("取消", role: .cancel) { repositoryPendingDelete = nil }
         } message: { Text("删除只会移除该软件源及其远端索引，不会删除本机已安装软件或插件库存。") }
+    }
+
+    @ViewBuilder
+    private func packageDetailPage(for package: RepositoryPackageRecord) -> some View {
+        RepositoryPackageDetailPage(package: package,
+            dpkgPackages: store.dpkgPackages,
+            managedPackages: store.managedPackages,
+            e9CatalogPublisher: e9CatalogPublisher,
+            e9ManagedIdentityReader: e9ManagedIdentityReader,
+            downloader: downloader,
+            downloadDirectory: downloadDirectory,
+            managedUpdateWorkflow: managedUpdateWorkflow,
+            onInstall: onInstall,
+            onUninstall: onUninstall,
+            onManagedMutation: { await load() })
+    }
+
+    @ViewBuilder
+    private func repositoryCategoriesPage(for repository: RepositoryRecord) -> some View {
+        RepositoryCategoriesPage(repository: repository,
+            packages: packages,
+            catalog: catalog,
+            refreshService: refreshService,
+            downloader: downloader,
+            downloadDirectory: downloadDirectory,
+            onCatalogMutation: onCatalogMutation,
+            detailBuilder: { package in packageDetailPage(for: package) },
+            onRefresh: { await refresh(repository) })
     }
 
     private func load() async {
