@@ -52,7 +52,7 @@ public struct Persona99DPKGPackageManagerAdapter: E6DPKGPackageManagerPort, Send
         let root = try installationRoot()
         let result = try executor.runPersona99Command("dpkg", ["--root=\(root)", "--admindir=\(databaseRoot)", "--install", snapshot.path], executableCandidates: executableCandidates("dpkg"))
         guard result.status == 0 else { return .init(state: .failed, packageIdentifier: request.packageIdentifier, requestedVersion: request.version, installedVersion: nil, diagnostic: result.output) }
-        return try query(packageIdentifier: request.packageIdentifier)
+        return try await query(packageIdentifier: request.packageIdentifier)
         #else
         throw SystemWriteAdapterError.unavailable("Persona99 DPKG 仅支持目标 Darwin 越狱环境。")
         #endif
@@ -70,7 +70,7 @@ public struct Persona99DPKGPackageManagerAdapter: E6DPKGPackageManagerPort, Send
         guard result.status == 0 else {
             return .init(state: .failed, packageIdentifier: packageIdentifier, requestedVersion: "", installedVersion: nil, diagnostic: result.output)
         }
-        return try query(packageIdentifier: packageIdentifier)
+        return try await query(packageIdentifier: packageIdentifier)
         #else
         throw SystemWriteAdapterError.unavailable("Persona99 DPKG 仅支持目标 Darwin 越狱环境。")
         #endif

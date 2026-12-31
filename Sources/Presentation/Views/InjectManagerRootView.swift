@@ -28,7 +28,7 @@ private final class InventoryPresentationStore: ObservableObject {
     @Published var injectionAnalysisStatus: String?
     private var detailEvidenceLoadsInFlight = Set<String>()
     private var detailEvidenceGeneration: UInt64 = 0
-    private let packageActions: PackageActionService?
+    let packageActions: PackageActionService?
     private let managedLifecycleWorkflow: ManagedPackageLifecycleWorkflow?
     private let installJobs: InstallJobOrchestrator?
     private let recoveryCoordinator: ManagedPackageRecoveryCoordinator?
@@ -557,7 +557,7 @@ public struct InjectManagerRootView: View {
                     }
                     let routeLines = (e2PreflightLines + decisionLines).joined(separator: "\n\n")
                     let routeDecision = decisions.decisions.first(where: { $0.jobIdentifier == accepted.job.id.rawValue })
-                    if remotePackage == nil, userConfirmed, let packageActions,
+                    if remotePackage == nil, userConfirmed, let packageActions = store.packageActions,
                        let decision = routeDecision,
                        decision.installationOwner == .dpkgPackage,
                        (decision.action == .installOriginalWithDPKG || decision.action == .installConvertedDEBWithDPKG),
@@ -570,7 +570,7 @@ public struct InjectManagerRootView: View {
                         await store.load(); await store.loadRecentJobs()
                         store.setPackageActionStatus("\(debEvidence.packageIdentifier ?? "Local DEB") · local DPKG · \(job.state.rawValue) · Job \(job.id.rawValue)")
                         importMessage = "本地完整 DEB 已交由系统 DPKG 执行。\nPackage：\(debEvidence.packageIdentifier ?? "未知") · \(debEvidence.version ?? "未知")\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)\n\n\(routeLines)"
-                    } else if let remotePackage, userConfirmed, let packageActions,
+                    } else if let remotePackage, userConfirmed, let packageActions = store.packageActions,
                        let decision = routeDecision, decision.installationOwner == .dpkgPackage {
                         let job: InstallJob
                         let stagedDEB = accepted.stagedDirectory.appendingPathComponent(analysis.inputs.first(where: { $0.debEvidence != nil })?.stagedRelativePath ?? accepted.manifest.files.first?.relativePath ?? "")
@@ -1197,7 +1197,8 @@ private struct SourcesInventoryPage: View {
                         NavigationLink { RepositoryPackageDetailPage(package: package, dpkgPackages: store.dpkgPackages, managedPackages: store.managedPackages,
                             e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
                             downloader: downloader, downloadDirectory: downloadDirectory, managedUpdateWorkflow: managedUpdateWorkflow,
-                            onInstall: onInstall, onUninstall: onUninstall) } label: {
+                            onInstall: onInstall, onUninstall: onUninstall,
+                            onManagedMutation: { await load() }) } label: {
                             RepositoryPackageRow(package: package)
                         }
                     }
@@ -1235,7 +1236,8 @@ private struct SourcesInventoryPage: View {
                                     e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
                                     downloader: downloader, downloadDirectory: downloadDirectory,
                                     managedUpdateWorkflow: managedUpdateWorkflow,
-                                    onInstall: onInstall, onUninstall: onUninstall) },
+                                    onInstall: onInstall, onUninstall: onUninstall,
+                                    onManagedMutation: { await load() }) },
                                 onRefresh: { await refresh(repository) })
                         } label: {
                             VStack(alignment: .leading, spacing: 5) {
@@ -1527,13 +1529,14 @@ private struct RepositoryPackageDetailPage: View {
     let e9CatalogPublisher: E9RepositoryCatalogPublisher?
     let e9ManagedIdentityReader: E9ManagedPackageIdentityReader?
     private var localAssociation: RepositoryLocalPackageAssociation? { persistedAssociation }
-    private var hasManagedAssociation: Bool { guard let localAssociation else { return true }; return !localAssociation.managedPackageIdentifiers.isEmpty || localAssociation.matchedPlugins.contains { $0.ownership == .injectManager } }
+    private var hasManagedAssociation: Bool { guard let localAssociation else { return true }; return !localAssociation.managedPackageIdentifiers.isEmpty || localAssociation.matchedPlugins.contains { $0.managedPackageIdentifier != nil } }
     private var matchedDPKGPackage: InventoryDPKGPackage? { dpkgPackages.first(where: { $0.packageIdentifier.caseInsensitiveCompare(package.packageIdentifier) == .orderedSame && $0.currentState == .installed && ($0.architecture == "all" || package.architecture == "all" || $0.architecture.caseInsensitiveCompare(package.architecture) == .orderedSame) }) }
     let downloader: RepositoryPackageDownloadService?
     let downloadDirectory: URL?
     let managedUpdateWorkflow: ManagedRepositoryUpdateWorkflow?
     let onInstall: (URL, RepositoryPackageRecord, InstallJobOperation) -> Void
     let onUninstall: (InventoryDPKGPackage) -> Void
+    var onManagedMutation: () async -> Void = {}
     @State private var associationPublishStatus: String?
     @State private var persistedAssociation: RepositoryLocalPackageAssociation?
     @State private var isDownloading = false
@@ -1659,7 +1662,7 @@ private struct RepositoryPackageDetailPage: View {
                         _ = try await managedUpdateWorkflow.update(package: managed, from: package,
                             userConfirmed: true)
                         status = "Managed Package 更新已完成；E6 部署与 E8 Receipt 已提交。"
-                        await store.load()
+                        await onManagedMutation()
                     } catch { status = error.localizedDescription }
                 }
             }

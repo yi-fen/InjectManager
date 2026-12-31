@@ -38,4 +38,8 @@ public protocol RepositoryCatalogRepository: Sendable {
     func remove(identifier: UUID) async throws
     func replacePackages(repositoryID: UUID, records: [RepositoryPackageRecord]) async throws
     func packages(repositoryID: UUID) async throws -> [RepositoryPackageRecord]
+    func beginRefresh(repositoryID: UUID) async throws -> Int64
+    func commitVerifiedRefresh(repository: RepositoryRecord, records: [RepositoryPackageRecord], expectedGeneration: Int64) async throws
+    func markRefreshFailed(repositoryID: UUID, expectedGeneration: Int64, message: String) async throws
+    func invalidateTrust(repository: RepositoryRecord) async throws
 }

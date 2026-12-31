@@ -344,7 +344,9 @@ public struct ApplicationCompositionRoot: Sendable {
         InjectManagerRootView(inventoryService: inventory, inputIntakeService: e1InputIntake,
             inputAnalysisService: e1PackageAnalysis, debRoutingService: debRouting,
             debPayloadExtractor: debPayloadExtractor, dpkgPathOwnershipInspector: dpkgPathOwnershipInspector,
-            environmentProfileService: e7Environment, configurationDeployment: e5ConfigurationDeployment,
+            environmentProfileService: e7Environment,
+            e2PreflightWorkflow: e2Preflight, e2ProductionEvidenceProvider: e2ProductionEvidenceProvider,
+            configurationDeployment: e5ConfigurationDeployment,
             configurationStagingDirectory: generatedFiltersDirectory, userSettingsService: userSettings,
             repositoryCatalog: e9RepositoryCatalog, repositoryRefresh: e9RepositoryRefresh,
             e9CatalogPublisher: e9RepositoryCatalogPublisher,
@@ -354,7 +356,6 @@ public struct ApplicationCompositionRoot: Sendable {
             managedRepositoryUpdateWorkflow: managedRepositoryUpdateWorkflow,
             managedPackageWorkflow: managedPackageWorkflow, managedInjectionDirectory: managedInjectionDirectory,
             packageActions: packageActions, managedPackageLifecycleWorkflow: managedPackageLifecycleWorkflow,
-            e2PreflightWorkflow: e2Preflight, e2ProductionEvidenceProvider: e2ProductionEvidenceProvider,
             installJobs: installJobs, recoveryCoordinator: managedPackageRecoveryCoordinator)
     }
     #endif

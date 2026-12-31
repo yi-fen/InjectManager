@@ -543,10 +543,9 @@ public enum Persona99WorkerEntrypoint {
         guard fchmod(requestFD, mode_t(0o600)) == 0, fcntl(requestFD, F_FULLFSYNC) == 0 else {
             throw FileMutationError.commandFailed("同步 Worker 请求失败：\(errno)")
         }
-        var executable = [CChar](repeating: 0, count: Int(PATH_MAX))
-        var size = UInt32(executable.count)
-        guard _NSGetExecutablePath(&executable, &size) == 0 else { throw FileMutationError.privilegeUnavailable("无法定位 InjectManager 当前可执行文件。") }
-        let executablePath = String(cString: executable)
+        guard let executablePath = Bundle.main.executablePath else {
+            throw FileMutationError.privilegeUnavailable("无法定位 InjectManager 当前可执行文件。")
+        }
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else { throw FileMutationError.privilegeUnavailable("无法初始化 Persona99 Worker 属性。") }
         defer { posix_spawnattr_destroy(&attributes) }
