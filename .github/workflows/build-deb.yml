@@ -67,6 +67,9 @@ jobs:
             echo "Swift=$(swift --version | head -1)"
           } > Artifacts/build-metadata.txt
 
+      - name: Build static archive compression libraries
+        run: Build/Scripts/build-archive-deps-ios.sh
+
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
 
@@ -83,6 +86,10 @@ jobs:
           lipo "$APP/InjectManager" -verify_arch arm64
           file "$APP/InjectManager" | tee Artifacts/app-file-type.txt
           otool -L "$APP/InjectManager" > Artifacts/app-linked-libraries.txt
+          if grep -E '@rpath/lib(lzma|zstd)\.' Artifacts/app-linked-libraries.txt; then
+            echo "::error::InjectManager still has runtime dependencies on liblzma/libzstd; static linking did not take effect."
+            exit 1
+          fi
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"
 
       - name: Sign app Mach-O binaries for selected scheme
@@ -116,6 +123,10 @@ jobs:
           lipo "$APP_BINARY" -verify_arch arm64
           file "$APP_BINARY" | tee Artifacts/packaged-app-file-type.txt
           otool -L "$APP_BINARY" > Artifacts/packaged-app-linked-libraries.txt
+          if grep -E '@rpath/lib(lzma|zstd)\.' Artifacts/packaged-app-linked-libraries.txt; then
+            echo "::error::Packaged InjectManager still dynamically depends on liblzma/libzstd."
+            exit 1
+          fi
           ldid -e "$APP_BINARY" > Artifacts/packaged-app-entitlements.plist
           Build/Scripts/validate-deb-artifact.sh "$PACKAGE_FILE" "$PACKAGE_MODE" "$APP_BINARY" Artifacts/packaged-app-entitlements.plist
           shasum -a 256 "$PACKAGE_FILE" | tee Artifacts/SHA256SUMS.txt

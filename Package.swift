@@ -8,7 +8,7 @@ let package = Package(
     targets: [
         .systemLibrary(name: "CSQLite", path: "Sources/Infrastructure/Persistence/CSQLite"),
         .target(name: "InjectManagerRuntimeBridgeC", path: "Bridges/RuntimeBridgeC", publicHeadersPath: "include"),
-        .target(name: "InjectManagerArchiveBridgeC", path: "Bridges/ArchiveBridgeC", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z"), .linkedLibrary("bz2"), .linkedLibrary("lzma"), .linkedLibrary("zstd"), .unsafeFlags(["-L", "Bridges/ArchiveBridgeC/vendor"], .when(platforms: [.iOS]))]),
+        .target(name: "InjectManagerArchiveBridgeC", path: "Bridges/ArchiveBridgeC", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z"), .linkedLibrary("bz2"), .linkedLibrary("lzma"), .linkedLibrary("zstd"), .unsafeFlags(["-L", "Bridges/ArchiveBridgeC/vendor-static"], .when(platforms: [.iOS]))]),
         .target(name: "InjectManager", dependencies: ["CSQLite", "InjectManagerRuntimeBridgeC", "InjectManagerArchiveBridgeC"], path: "Sources")
     ],
     swiftLanguageVersions: [.v5]
