@@ -216,6 +216,9 @@ private final class InventoryPresentationStore: ObservableObject {
     func scanInventory(trigger: BinaryIntelligenceScanTrigger = .userRefresh) async {
         guard let service, !isScanningInventory else { return }
         isScanningInventory = true; defer { isScanningInventory = false }
+        let progressText = trigger == .pageEntry ? "正在扫描应用、插件与 DPKG 数据库…" : "正在重新扫描库存…"
+        applicationStatus = progressText
+        pluginStatus = progressText
         do {
             let report = try await service.scanInventory(trigger: trigger); await load()
             detailEvidenceGeneration &+= 1

@@ -236,9 +236,13 @@ public struct InventoryManagementService: Sendable {
             return !overlapsManaged
         }
         let mergedPlugins = filteredScannedPlugins + managedPlugins
-        let binary = await binaryDiscovery.enrich(applications: apps.applications, plugins: mergedPlugins, scanSession: scanSession)
+        // Inventory list scanning is identity/ownership discovery only. Deep Mach-O,
+        // Objective-C and dyld-cache analysis runs from detail/injection requests via
+        // analyzeOnDemand; running it for every bundle on page entry can keep the first
+        // scan busy for minutes and prevents the committed inventory from appearing.
+        let binary = InventoryBinaryDiscoveryResult(applications: apps.applications, plugins: mergedPlugins)
         try Task.checkCancellation()
-        var warnings = apps.metadata.warnings + scannedPlugins.metadata.warnings + dpkgPackages.metadata.warnings + binary.warnings
+        var warnings = apps.metadata.warnings + scannedPlugins.metadata.warnings + dpkgPackages.metadata.warnings
         if suppressedManagedDuplicates > 0 {
             warnings.append("已将 \(suppressedManagedDuplicates) 个与 Receipt-backed Managed Package 路径重叠的未知散装扫描记录并入 E8 正式插件身份，避免重复库存。")
         }

@@ -31,8 +31,11 @@ public struct DpkgPluginInventoryScanner: PluginInventoryScanning {
             if environment == .rootHide { return RuntimeJailbreakBridge.rootHidePhysicalPath(for: path) ?? "" }
             return physical(path, root: root)
         }
-        let injectionRoots = configuredInjection.map(map).filter { !$0.isEmpty }
-        let dpkgRoots = configuredDPKG.map(map).filter { !$0.isEmpty }
+        func canonicalMappedRoot(_ path: String) -> String {
+            URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        let injectionRoots = configuredInjection.map(map).filter { !$0.isEmpty }.map(canonicalMappedRoot)
+        let dpkgRoots = configuredDPKG.map(map).filter { !$0.isEmpty }.map(canonicalMappedRoot)
         var warnings: [String] = []
         var readableDB = false
         var plugins: [InventoryPlugin] = []

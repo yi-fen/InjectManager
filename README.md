@@ -1,14 +1,14 @@
-# InjectManager 0.1.33 Build133 DEB 打包源码
+# InjectManager 0.1.34 Build134 DEB 打包源码
 
 本目录是用于公开仓库和 GitHub Actions 在线生成 RootHide DEB 的最小源码快照，只包含 App、核心 Swift 源码、C Bridge、签名与打包脚本、XcodeGen 配置和直接组装 DEB 所需文件。
 
 ## 在线构建
 
-推送后在 GitHub Actions 中手动运行 **InjectManager Build133 Roothide DEB** workflow。
+推送后在 GitHub Actions 中手动运行 **InjectManager Build134 Roothide DEB** workflow。
 
 当前流水线产出：
 
-- `InjectManager_0.1.33-133_roothide.deb`
+- `InjectManager_0.1.34-134_roothide.deb`
 - SHA256、包内容、依赖库、签名 entitlement 和包校验报告
 
 ## 本地打包要求
@@ -37,7 +37,7 @@ Build/Scripts/prepare-theos-package.sh \
   build/Build/Products/Release-iphoneos/InjectManager.app roothide
 
 dpkg-deb --build --root-owner-group Build/Packaging/layout \
-  InjectManager_0.1.33-133_roothide.deb
+  InjectManager_0.1.34-134_roothide.deb
 ```
 
 ## 范围说明

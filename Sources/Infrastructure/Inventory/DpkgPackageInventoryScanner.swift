@@ -39,8 +39,14 @@ public struct DpkgPackageInventoryScanner: DPKGPackageInventoryScanning {
         var seen = Set<String>()
         for configuredRoot in roots {
             if Task.isCancelled { warnings.append("DPKG 库存扫描已取消；本轮结果不完整。"); break }
-            let physicalRoot = map(configuredRoot)
-            guard !physicalRoot.isEmpty else { continue }
+            let mappedRoot = map(configuredRoot)
+            guard !mappedRoot.isEmpty else { continue }
+            // RootHide's jbroot can expose system-provided intermediate links such as
+            // <jbroot>/var. Resolve only the trusted database root; the final status
+            // file is still opened with O_NOFOLLOW and regular-file/stability checks.
+            let physicalRoot = URL(fileURLWithPath: mappedRoot)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL.path
             let statusURL = URL(fileURLWithPath: physicalRoot).appendingPathComponent("status")
             guard FileManager.default.fileExists(atPath: statusURL.path) else { continue }
             guard let data = try? DurablePOSIXFile.readInventoryArtifact(statusURL, maximumBytes: 64 * 1024 * 1024),
