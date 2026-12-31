@@ -1227,43 +1227,28 @@ private struct SourcesInventoryPage: View {
             } else {
                 Section("软件源列表") {
                     ForEach(repositories) { repository in
-                        let remotePackageCount = packages.filter { $0.repositoryID == repository.id }.count
-                        NavigationLink {
-                            RepositoryCategoriesPage(repository: repository, packages: packages, catalog: catalog,
-                                refreshService: refreshService, downloader: downloader, downloadDirectory: downloadDirectory,
-                                onCatalogMutation: onCatalogMutation,
-                                detailBuilder: { package in RepositoryPackageDetailPage(package: package,
-                                    dpkgPackages: store.dpkgPackages, managedPackages: store.managedPackages,
-                                    e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
-                                    downloader: downloader, downloadDirectory: downloadDirectory,
-                                    managedUpdateWorkflow: managedUpdateWorkflow,
-                                    onInstall: onInstall, onUninstall: onUninstall,
-                                    onManagedMutation: { await load() }) },
-                                onRefresh: { await refresh(repository) })
-                        } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text(repository.name).font(.headline)
-                                    Spacer()
-                                    Circle().fill(repository.isEnabled ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                                }
-                                Text(repository.baseURL).font(.caption).foregroundColor(.secondary).lineLimit(2)
-                                Text(repository.distribution.isEmpty ? "Flat APT" : "Suite: \(repository.distribution) · \(repository.components.joined(separator: ", "))")
-                                    .font(.caption2).foregroundColor(.secondary)
-                                Text(verbatim: "\(repository.refreshState) · \(remotePackageCount) 个远端 Package")
-                                    .font(.caption2).foregroundColor(repository.refreshState == "failed" ? .red : .secondary)
-                            }.padding(.vertical, 3)
-                        }
-                        .contextMenu {
-                            Button(repository.isEnabled ? "停用" : "启用") { Task { await setEnabled(repository, !repository.isEnabled) } }
-                            Button("编辑") { editingRepository = repository; showingEditor = true }
-                            Button("刷新索引") { Task { await refresh(repository) } }.disabled(!repository.isEnabled || refreshService == nil)
-                            Button("删除", role: .destructive) { repositoryPendingDelete = repository; showingDeleteConfirmation = true }
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) { repositoryPendingDelete = repository; showingDeleteConfirmation = true } label: { Label("删除", systemImage: "trash") }
-                            Button { Task { await setEnabled(repository, !repository.isEnabled) } } label: { Label(repository.isEnabled ? "停用" : "启用", systemImage: "power") }.tint(.orange)
-                        }
+                        RepositoryListRow(
+                            repository: repository,
+                            packageCount: packages.filter { $0.repositoryID == repository.id }.count,
+                            refreshAvailable: refreshService != nil,
+                            destination: {
+                                RepositoryCategoriesPage(repository: repository, packages: packages, catalog: catalog,
+                                    refreshService: refreshService, downloader: downloader, downloadDirectory: downloadDirectory,
+                                    onCatalogMutation: onCatalogMutation,
+                                    detailBuilder: { package in RepositoryPackageDetailPage(package: package,
+                                        dpkgPackages: store.dpkgPackages, managedPackages: store.managedPackages,
+                                        e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
+                                        downloader: downloader, downloadDirectory: downloadDirectory,
+                                        managedUpdateWorkflow: managedUpdateWorkflow,
+                                        onInstall: onInstall, onUninstall: onUninstall,
+                                        onManagedMutation: { await load() }) },
+                                    onRefresh: { await refresh(repository) })
+                            },
+                            onToggleEnabled: { Task { await setEnabled(repository, !repository.isEnabled) } },
+                            onEdit: { editingRepository = repository; showingEditor = true },
+                            onRefresh: { Task { await refresh(repository) } },
+                            onDelete: { repositoryPendingDelete = repository; showingDeleteConfirmation = true }
+                        )
                     }
                 }
             }
@@ -1358,6 +1343,53 @@ private struct SourcesInventoryPage: View {
     private func refreshAll() async {
         isRefreshingAll = true; defer { isRefreshingAll = false }
         for repository in repositories where repository.isEnabled { await refresh(repository) }
+    }
+}
+
+private struct RepositoryListRow<Destination: View>: View {
+    let repository: RepositoryRecord
+    let packageCount: Int
+    let refreshAvailable: Bool
+    @ViewBuilder let destination: () -> Destination
+    let onToggleEnabled: () -> Void
+    let onEdit: () -> Void
+    let onRefresh: () -> Void
+    let onDelete: () -> Void
+
+    private var suiteText: String {
+        repository.distribution.isEmpty ? "Flat APT" : "Suite: \(repository.distribution) · \(repository.components.joined(separator: ", "))"
+    }
+
+    var body: some View {
+        NavigationLink {
+            destination()
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(repository.name).font(.headline)
+                    Spacer()
+                    Circle().fill(repository.isEnabled ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                }
+                Text(repository.baseURL).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                Text(suiteText).font(.caption2).foregroundColor(.secondary)
+                Text(verbatim: "\(repository.refreshState) · \(packageCount) 个远端 Package")
+                    .font(.caption2)
+                    .foregroundColor(repository.refreshState == "failed" ? .red : .secondary)
+            }
+            .padding(.vertical, 3)
+        }
+        .contextMenu {
+            Button(repository.isEnabled ? "停用" : "启用", action: onToggleEnabled)
+            Button("编辑", action: onEdit)
+            Button("刷新索引", action: onRefresh).disabled(!repository.isEnabled || !refreshAvailable)
+            Button("删除", role: .destructive, action: onDelete)
+        }
+        .swipeActions {
+            Button(role: .destructive, action: onDelete) { Label("删除", systemImage: "trash") }
+            Button(action: onToggleEnabled) {
+                Label(repository.isEnabled ? "停用" : "启用", systemImage: "power")
+            }.tint(.orange)
+        }
     }
 }
 
