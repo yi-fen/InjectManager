@@ -16,4 +16,12 @@ public enum InjectManagerApplicationDirectories {
         )
         return raw.resolvingSymlinksInPath().standardizedFileURL
     }
+
+    /// Current local persistence epoch. The pre-Build137 schema/replay state can leave the
+    /// launch gate busy after an inventory scan; keep the old directory untouched while
+    /// giving read-only test builds a fresh, consistent local database family.
+    public static func storageDirectoryURL(create: Bool = true) throws -> URL {
+        try applicationSupportURL(create: create)
+            .appendingPathComponent("InjectManager-Local-v2", isDirectory: true)
+    }
 }

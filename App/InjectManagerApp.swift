@@ -13,6 +13,7 @@ enum InjectManagerEntry {
 struct InjectManagerUIApp: App {
     @State private var compositionRoot: ApplicationCompositionRoot?
     @State private var startupError: String?
+    @State private var startupPhase = "正在检测越狱环境…"
 
     var body: some Scene {
         WindowGroup {
@@ -22,7 +23,14 @@ struct InjectManagerUIApp: App {
                 } else if let startupError {
                     Text("InjectManager 初始化失败：\(startupError)")
                 } else {
-                    ProgressView("正在初始化数据库、越狱环境与恢复任务…")
+                    VStack(spacing: 14) {
+                        ProgressView()
+                        Text(startupPhase)
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 32)
                 }
             }
             .task { await bootstrapIfNeeded() }
@@ -33,10 +41,14 @@ struct InjectManagerUIApp: App {
     private func bootstrapIfNeeded() async {
         guard compositionRoot == nil, startupError == nil else { return }
         do {
-            let support = try InjectManagerApplicationDirectories.applicationSupportURL(create: true)
-                .appendingPathComponent("InjectManager", isDirectory: true)
+            let phaseUpdate: @Sendable (String) -> Void = { phase in
+                Task { @MainActor in startupPhase = phase }
+            }
+            let support = try InjectManagerApplicationDirectories.storageDirectoryURL(create: true)
             compositionRoot = try await ApplicationCompositionRoot.makeForCurrentEnvironment(
-                databaseURL: support.appendingPathComponent("injectmanager.sqlite3"))
+                databaseURL: support.appendingPathComponent("injectmanager.sqlite3"),
+                phase: phaseUpdate
+            )
         } catch { startupError = error.localizedDescription }
     }
 }

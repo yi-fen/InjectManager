@@ -438,13 +438,20 @@ public struct ApplicationCompositionRoot: Sendable {
 
     /// Production bootstrap: detect E7 paths first, then compose the direct, short-lived Persona99 writer.
     /// If the environment/path evidence is not unique and verified, retain the fail-closed unavailable writer.
-    public static func makeForCurrentEnvironment(databaseURL: URL) async throws -> ApplicationCompositionRoot {
+    public static func makeForCurrentEnvironment(
+        databaseURL: URL,
+        phase: @escaping @Sendable (String) -> Void = { _ in }
+    ) async throws -> ApplicationCompositionRoot {
+        phase("正在检测越狱环境…")
         let environmentDetector = DeviceEnvironmentDetector()
         let frameworkDetector = InjectionFrameworkDetectorService()
         let pathDetector = InjectionPathDiscoveryService()
         let environment = await environmentDetector.detect()
+        phase("正在检测注入框架…")
         let framework = await frameworkDetector.detect(in: environment)
+        phase("正在检测注入目录…")
         let paths = await pathDetector.detectPaths(in: environment, framework: framework)
+        phase("正在初始化本地数据库与服务…")
         let supportRoot = databaseURL.deletingLastPathComponent()
         let stagingRoot = supportRoot.appendingPathComponent("StagedInputs", isDirectory: true)
         let backupRoot = supportRoot.appendingPathComponent("E6Backups", isDirectory: true)
@@ -461,7 +468,8 @@ public struct ApplicationCompositionRoot: Sendable {
                 pathDetector: pathDetector, filterRewriteAuthorization: filterAuthorization,
                 repositorySignatureVerifier: signatureVerifier,
                 managedInjectionDirectory: configuration.injectionDirectory)
-            _ = try await root.recoverAtStartup()
+            // Build137 fast bootstrap: durable startup replay is not allowed to block the
+            // inventory UI. Manual reconciliation remains available from the settings flow.
             return root
         }
         let gpgvCandidates = ["/var/jb/usr/bin/gpgv", "/usr/bin/gpgv", "/var/jb/bin/gpgv"]
@@ -471,7 +479,6 @@ public struct ApplicationCompositionRoot: Sendable {
             environmentDetector: environmentDetector, frameworkDetector: frameworkDetector,
             pathDetector: pathDetector, filterRewriteAuthorization: staticFilterAuthorization(for: framework.framework),
             repositorySignatureVerifier: signatureVerifier)
-        _ = try await root.recoverAtStartup()
         return root
     }
 

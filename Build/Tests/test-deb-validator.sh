@@ -38,11 +38,11 @@ for mode in rootless roothide; do
   cp "$TMP/fake-macho" "$appdir/InjectManager"
   cat > "$pkgroot/DEBIAN/control" <<CONTROL
 Package: cn.yfen.injectmanager
-Version: 0.1.36-136
+Version: 0.1.37-137
 Architecture: $arch
-Description: Build136 validator fixture
+Description: Build137 validator fixture
 Maintainer: InjectManager Project
-X-InjectManager-Build: 136
+X-InjectManager-Build: 137
 CONTROL
   dpkg-deb --build --root-owner-group "$pkgroot" "$TMP/$mode.deb" >/dev/null
   LIPO="$TMP/bin/lipo" "$VALIDATOR" "$TMP/$mode.deb" "$mode" "$appdir/InjectManager" "$ent"
@@ -54,4 +54,4 @@ dpkg-deb --build --root-owner-group "$TMP/roothide" "$TMP/wrong-arch.deb" >/dev/
 if LIPO="$TMP/bin/lipo" "$VALIDATOR" "$TMP/wrong-arch.deb" roothide "$TMP/roothide/Applications/InjectManager.app/InjectManager" "$TMP/entitlements.plist" >/dev/null 2>&1; then
   echo 'Negative test failed: wrong architecture was accepted.' >&2; exit 1
 fi
-echo 'Build136 DEB validator integration tests passed (2 positive, 1 negative).'
+echo 'Build137 DEB validator integration tests passed (2 positive, 1 negative).'
