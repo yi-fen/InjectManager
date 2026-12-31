@@ -9,6 +9,19 @@ import Glibc
 /// The final directory and file are never resolved through a symlink. On Apple platforms the
 /// content barrier is F_FULLFSYNC; on non-Apple hosts fsync is used for regression tests only.
 enum DurablePOSIXFile {
+    /// iOS exposes `/var` as a root-level symlink to `/private/var`. The descriptor-based
+    /// walker uses O_NOFOLLOW for every untrusted path component, so this OS-provided alias
+    /// must be canonicalized before traversal. Other symlinks remain fail-closed.
+    static func canonicalSystemPath(_ path: String) -> String {
+        #if canImport(Darwin)
+        if path == "/var" { return "/private/var" }
+        if path.hasPrefix("/var/") {
+            return "/private/var/" + path.dropFirst("/var/".count)
+        }
+        #endif
+        return path
+    }
+
     enum Failure: Error, LocalizedError {
         case invalidPath(String), system(String, Int32), invalidObject(String), tooLarge(String)
         var errorDescription: String? {
@@ -250,8 +263,9 @@ enum DurablePOSIXFile {
         return names.sorted()
     }
 
-    private static func openDirectoryChain(_ path: String, create: Bool) throws -> Int32 {
-        guard path.hasPrefix("/"), !path.contains("\0"), !path.contains("//") else { throw Failure.invalidPath(path) }
+    private static func openDirectoryChain(_ rawPath: String, create: Bool) throws -> Int32 {
+        guard rawPath.hasPrefix("/"), !rawPath.contains("\0"), !rawPath.contains("//") else { throw Failure.invalidPath(rawPath) }
+        let path = canonicalSystemPath(rawPath)
         let components = path.split(separator: "/").map(String.init)
         var descriptor = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard descriptor >= 0 else { throw Failure.system("open root", errno) }
@@ -263,13 +277,14 @@ enum DurablePOSIXFile {
             if next < 0 && errno == ENOENT && create {
                 let made = component.withCString { mkdirat(descriptor, $0, mode_t(0o700)) }
                 if made != 0 && errno != EEXIST {
-                    let code = errno; _ = close(descriptor); throw Failure.system("mkdirat directory", code)
+                    let code = errno; _ = close(descriptor); throw Failure.system("mkdirat directory \(component) in \(path)", code)
                 }
                 if made == 0 { try syncDirectory(descriptor) }
                 next = component.withCString { openat(descriptor, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
             }
             if next < 0 {
-                let code = errno; _ = close(descriptor); throw Failure.system("openat directory \(component)", code)
+                let code = errno; _ = close(descriptor)
+                throw Failure.system("openat directory \(component) in \(path)", code)
             }
             _ = close(descriptor); descriptor = next
         }

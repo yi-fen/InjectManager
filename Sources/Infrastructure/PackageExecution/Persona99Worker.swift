@@ -294,8 +294,9 @@ public enum Persona99WorkerEntrypoint {
             return Persona99WorkerResponse(ok: true, message: nil, exists: false, isDirectory: false, isSymbolicLink: false, commandStatus: exitCode, commandOutput: text)
         }
 
-        private static func openParent(_ path: String) throws -> (Int32, String) {
-            guard path.hasPrefix("/"), !path.contains("\0"), !path.contains("//") else { throw WorkerError.invalidPath(path) }
+        private static func openParent(_ rawPath: String) throws -> (Int32, String) {
+            guard rawPath.hasPrefix("/"), !rawPath.contains("\0"), !rawPath.contains("//") else { throw WorkerError.invalidPath(rawPath) }
+            let path = DurablePOSIXFile.canonicalSystemPath(rawPath)
             let parts = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst().map(String.init)
             guard let leaf = parts.last, !leaf.isEmpty, leaf != ".", leaf != "..", !leaf.contains("/") else { throw WorkerError.invalidPath(path) }
             let directories = parts.dropLast()
@@ -304,7 +305,7 @@ public enum Persona99WorkerEntrypoint {
             for component in directories {
                 guard !component.isEmpty, component != ".", component != ".." else { close(fd); throw WorkerError.invalidPath(path) }
                 let next = component.withCString { openat(fd, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
-                if next < 0 { let e = errno; close(fd); throw WorkerError.system("openat directory \(component)", e) }
+                if next < 0 { let e = errno; close(fd); throw WorkerError.system("openat directory \(component) in \(path)", e) }
                 close(fd); fd = next
             }
             return (fd, leaf)
