@@ -88,19 +88,19 @@ jobs:
       - name: Sign app Mach-O binaries for selected scheme
         run: Build/Scripts/sign-app-ldid.sh "$APP_PATH" "$PACKAGE_MODE"
 
-      - name: Prepare Theos package layout
+      - name: Prepare DEB package layout
         run: Build/Scripts/prepare-theos-package.sh "$APP_PATH" "$PACKAGE_MODE"
 
       - name: Build selected DEB
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf .theos packages
-          THEOS_PACKAGE_SCHEME="$PACKAGE_MODE" make clean stage FINALPACKAGE=1
-          THEOS_PACKAGE_SCHEME="$PACKAGE_MODE" make package FINALPACKAGE=1
-          DEB="$(find "packages/$PACKAGE_MODE" -maxdepth 1 -type f -name '*.deb' -print -quit)"
-          [[ -n "$DEB" && -f "$DEB" ]]
-          mkdir -p Artifacts
+          rm -rf packages
+          mkdir -p packages Artifacts
+          PACKAGE_ARCH="$([[ "$PACKAGE_MODE" == "roothide" ]] && echo iphoneos-arm64e || echo iphoneos-arm64)"
+          DEB="packages/${PACKAGE_ID}_${PRODUCT_VERSION}-${PRODUCT_BUILD}_${PACKAGE_ARCH}.deb"
+          dpkg-deb --build --root-owner-group Build/Packaging/layout "$DEB"
+          [[ -f "$DEB" ]]
           PACKAGE_FILE="Artifacts/InjectManager_${PRODUCT_VERSION}-${PRODUCT_BUILD}_${PACKAGE_MODE}.deb"
           cp "$DEB" "$PACKAGE_FILE"
           dpkg-deb --info "$PACKAGE_FILE"
@@ -113,7 +113,7 @@ jobs:
           APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_INFO")"
           APP_BINARY="$APP_DIR/$APP_EXECUTABLE"
           [[ -f "$APP_BINARY" ]]
-          lipo -verify_arch arm64 "$APP_BINARY"
+          lipo "$APP_BINARY" -verify_arch arm64
           file "$APP_BINARY" | tee Artifacts/packaged-app-file-type.txt
           otool -L "$APP_BINARY" > Artifacts/packaged-app-linked-libraries.txt
           ldid -e "$APP_BINARY" > Artifacts/packaged-app-entitlements.plist
