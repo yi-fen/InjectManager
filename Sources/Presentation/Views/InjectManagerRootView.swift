@@ -225,8 +225,10 @@ private final class InventoryPresentationStore: ObservableObject {
             inventoryBinaryEvidencePresentationByOwner = report.binaryEvidencePresentationByOwner
             detailBinaryEvidence.removeAll()
             let summary = "统一扫描：APP \(report.applications.count) · 插件 \(report.plugins.count) · DPKG 软件包 \(report.dpkgPackageCount) · Managed 对账 \(report.managedReconciliation.checkedPackageCount) 个"
-            applicationStatus = summary + (report.isComplete ? " · 完整" : " · 部分结果/需复核")
-            pluginStatus = summary + " · \(report.warnings.count) 项提示"
+            let warningPreview = report.warnings.prefix(2).joined(separator: "；")
+            let warningSuffix = warningPreview.isEmpty ? "" : "\n\(warningPreview)"
+            applicationStatus = summary + (report.isComplete ? " · 完整" : " · 部分结果/需复核") + warningSuffix
+            pluginStatus = summary + " · \(report.warnings.count) 项提示" + warningSuffix
         } catch { let message = "统一库存扫描失败：\(error.localizedDescription)"; applicationStatus = message; pluginStatus = message; lastError = message }
     }
     var visibleApplications: [InventoryApplication] {
