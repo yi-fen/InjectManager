@@ -1272,10 +1272,10 @@ private struct SourcesInventoryPage: View {
             packages: packages,
             catalog: catalog,
             refreshService: refreshService,
+            onCatalogMutation: onCatalogMutation,
             downloader: downloader,
             downloadDirectory: downloadDirectory,
-            onCatalogMutation: onCatalogMutation,
-            detailBuilder: { package in packageDetailPage(for: package) },
+            detailBuilder: { package in AnyView(packageDetailPage(for: package)) },
             onRefresh: { await refresh(repository) })
     }
 
@@ -1413,7 +1413,7 @@ private struct RepositoryCategoriesPage: View {
     let onCatalogMutation: () async -> Void
     let downloader: RepositoryPackageDownloadService?
     let downloadDirectory: URL?
-    let detailBuilder: (RepositoryPackageRecord) -> RepositoryPackageDetailPage
+    let detailBuilder: (RepositoryPackageRecord) -> AnyView
     let onRefresh: () async -> Void
     @State private var catalogPackages: [RepositoryPackageRecord] = []
     @State private var didLoadCatalogPackages = false
@@ -1521,7 +1521,7 @@ private struct RepositoryPackageListPage: View {
     let repository: RepositoryRecord
     let category: String
     let packages: [RepositoryPackageRecord]
-    let detailBuilder: (RepositoryPackageRecord) -> RepositoryPackageDetailPage
+    let detailBuilder: (RepositoryPackageRecord) -> AnyView
     let downloader: RepositoryPackageDownloadService?
     let downloadDirectory: URL?
     @State private var query = ""
