@@ -13,7 +13,7 @@ concurrency:
 jobs:
   build-deb:
     name: Build InjectManager 0.1.31 Build131 (${{ matrix.jailbreak_environment }})
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
