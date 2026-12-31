@@ -80,7 +80,7 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
           APP="build/Build/Products/Release-iphoneos/InjectManager.app"
           [[ -d "$APP" && -f "$APP/InjectManager" ]]
-          lipo -verify_arch arm64 "$APP/InjectManager"
+          lipo "$APP/InjectManager" -verify_arch arm64
           file "$APP/InjectManager" | tee Artifacts/app-file-type.txt
           otool -L "$APP/InjectManager" > Artifacts/app-linked-libraries.txt
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"

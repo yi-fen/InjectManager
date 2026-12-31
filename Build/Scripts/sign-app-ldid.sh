@@ -13,7 +13,7 @@ command -v ldid >/dev/null || { echo "ldid is required" >&2; exit 2; }
 EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")
 MAIN_BINARY="$APP_PATH/$EXECUTABLE"
 [[ -f "$MAIN_BINARY" ]] || { echo "Missing main executable: $MAIN_BINARY" >&2; exit 3; }
-lipo -verify_arch arm64 "$MAIN_BINARY"
+lipo "$MAIN_BINARY" -verify_arch arm64
 COUNT=0
 while IFS= read -r -d '' FILE; do
   if file -b "$FILE" | grep -q 'Mach-O'; then

@@ -34,7 +34,7 @@ if [[ -z "$LIPO_TOOL" ]]; then
   elif command -v llvm-lipo >/dev/null 2>&1; then LIPO_TOOL="$(command -v llvm-lipo)"
   else echo 'Neither lipo nor llvm-lipo is available.' >&2; exit 15; fi
 fi
-"$LIPO_TOOL" -verify_arch arm64 "$APP_BINARY"
+"$LIPO_TOOL" "$APP_BINARY" -verify_arch arm64
 
 python3 - "$ENTITLEMENTS" "$MODE" <<'PY'
 import plistlib, sys

@@ -8,7 +8,7 @@ mkdir -p "$TMP/bin" "$TMP/rootless/DEBIAN" "$TMP/rootless/var/jb/Applications/In
          "$TMP/roothide/DEBIAN" "$TMP/roothide/Applications/InjectManager.app"
 cat > "$TMP/bin/lipo" <<'LIPO'
 #!/bin/sh
-[ "$1" = "-verify_arch" ] && [ "$2" = "arm64" ] && [ -f "$3" ]
+[ -f "$1" ] && [ "$2" = "-verify_arch" ] && [ "$3" = "arm64" ]
 LIPO
 chmod +x "$TMP/bin/lipo"
 printf 'fake Mach-O test fixture\n' > "$TMP/fake-macho"
