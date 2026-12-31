@@ -1,4 +1,4 @@
-name: InjectManager Build131 dual-environment DEB
+name: InjectManager Build131 Roothide DEB
 
 on:
   workflow_dispatch:
@@ -13,12 +13,12 @@ concurrency:
 jobs:
   build-deb:
     name: Build InjectManager 0.1.31 Build131 (${{ matrix.jailbreak_environment }})
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        jailbreak_environment: [rootless, roothide]
+        jailbreak_environment: [roothide]
     env:
       PACKAGE_MODE: ${{ matrix.jailbreak_environment }}
       PRODUCT_VERSION: 0.1.31
