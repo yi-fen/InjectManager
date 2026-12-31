@@ -1227,6 +1227,7 @@ private struct SourcesInventoryPage: View {
             } else {
                 Section("软件源列表") {
                     ForEach(repositories) { repository in
+                        let remotePackageCount = packages.filter { $0.repositoryID == repository.id }.count
                         NavigationLink {
                             RepositoryCategoriesPage(repository: repository, packages: packages, catalog: catalog,
                                 refreshService: refreshService, downloader: downloader, downloadDirectory: downloadDirectory,
@@ -1249,7 +1250,7 @@ private struct SourcesInventoryPage: View {
                                 Text(repository.baseURL).font(.caption).foregroundColor(.secondary).lineLimit(2)
                                 Text(repository.distribution.isEmpty ? "Flat APT" : "Suite: \(repository.distribution) · \(repository.components.joined(separator: ", "))")
                                     .font(.caption2).foregroundColor(.secondary)
-                                Text("\(repository.refreshState) · \(packages.filter { $0.repositoryID == repository.id }.count) 个远端 Package")
+                                Text(verbatim: "\(repository.refreshState) · \(remotePackageCount) 个远端 Package")
                                     .font(.caption2).foregroundColor(repository.refreshState == "failed" ? .red : .secondary)
                             }.padding(.vertical, 3)
                         }
