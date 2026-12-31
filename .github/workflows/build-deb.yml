@@ -1,0 +1,149 @@
+name: InjectManager Build131 dual-environment DEB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: injectmanager-build131-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-deb:
+    name: Build InjectManager 0.1.31 Build131 (${{ matrix.jailbreak_environment }})
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        jailbreak_environment: [rootless, roothide]
+    env:
+      PACKAGE_MODE: ${{ matrix.jailbreak_environment }}
+      PRODUCT_VERSION: 0.1.31
+      PRODUCT_BUILD: 131
+      PACKAGE_ID: cn.yfen.injectmanager
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install xcodegen ldid dpkg
+
+      - name: Install matching Theos toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$PACKAGE_MODE" == "rootless" ]]; then
+            THEOS_REPOSITORY="https://github.com/theos/theos.git"
+            THEOS_REF="2.1.1"
+          else
+            THEOS_REPOSITORY="https://github.com/roothide/theos.git"
+            THEOS_REF="master"
+          fi
+          git clone --depth 1 --branch "$THEOS_REF" --recurse-submodules "$THEOS_REPOSITORY" "$RUNNER_TEMP/theos"
+          echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/theos/bin" >> "$GITHUB_PATH"
+          echo "THEOS_REPOSITORY=$THEOS_REPOSITORY" >> "$GITHUB_ENV"
+          echo "THEOS_REF=$THEOS_REF" >> "$GITHUB_ENV"
+          echo "THEOS_COMMIT=$(git -C "$RUNNER_TEMP/theos" rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Record build provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Artifacts
+          {
+            echo "Product=InjectManager"
+            echo "ProductVersion=$PRODUCT_VERSION"
+            echo "Build=$PRODUCT_BUILD"
+            echo "BundleID=$PACKAGE_ID"
+            echo "JailbreakEnvironment=$PACKAGE_MODE"
+            echo "TheosRepository=$THEOS_REPOSITORY"
+            echo "TheosRef=$THEOS_REF"
+            echo "TheosCommit=$THEOS_COMMIT"
+            echo "Xcode=$(xcodebuild -version | tr '\n' ' ')"
+            echo "Swift=$(swift --version | head -1)"
+          } > Artifacts/build-metadata.txt
+
+      - name: Run packaging contract tests
+        run: Build/Tests/test-deb-validator.sh
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build iOS arm64 application
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project InjectManager.xcodeproj -scheme InjectManager \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
+          APP="build/Build/Products/Release-iphoneos/InjectManager.app"
+          [[ -d "$APP" && -f "$APP/InjectManager" ]]
+          lipo -verify_arch arm64 "$APP/InjectManager"
+          file "$APP/InjectManager" | tee Artifacts/app-file-type.txt
+          otool -L "$APP/InjectManager" > Artifacts/app-linked-libraries.txt
+          echo "APP_PATH=$APP" >> "$GITHUB_ENV"
+
+      - name: Sign app Mach-O binaries for selected scheme
+        run: Build/Scripts/sign-app-ldid.sh "$APP_PATH" "$PACKAGE_MODE"
+
+      - name: Prepare Theos package layout
+        run: Build/Scripts/prepare-theos-package.sh "$APP_PATH" "$PACKAGE_MODE"
+
+      - name: Build selected DEB
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .theos packages
+          THEOS_PACKAGE_SCHEME="$PACKAGE_MODE" make clean stage FINALPACKAGE=1
+          THEOS_PACKAGE_SCHEME="$PACKAGE_MODE" make package FINALPACKAGE=1
+          DEB="$(find "packages/$PACKAGE_MODE" -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          [[ -n "$DEB" && -f "$DEB" ]]
+          mkdir -p Artifacts
+          PACKAGE_FILE="Artifacts/InjectManager_${PRODUCT_VERSION}-${PRODUCT_BUILD}_${PACKAGE_MODE}.deb"
+          cp "$DEB" "$PACKAGE_FILE"
+          dpkg-deb --info "$PACKAGE_FILE"
+          dpkg-deb --contents "$PACKAGE_FILE" > Artifacts/package-contents.txt
+          rm -rf Artifacts/unpacked && mkdir -p Artifacts/unpacked
+          dpkg-deb -x "$PACKAGE_FILE" Artifacts/unpacked
+          APP_INFO="$(find Artifacts/unpacked -path '*/InjectManager.app/Info.plist' -print -quit)"
+          [[ -n "$APP_INFO" ]]
+          APP_DIR="$(dirname "$APP_INFO")"
+          APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_INFO")"
+          APP_BINARY="$APP_DIR/$APP_EXECUTABLE"
+          [[ -f "$APP_BINARY" ]]
+          lipo -verify_arch arm64 "$APP_BINARY"
+          file "$APP_BINARY" | tee Artifacts/packaged-app-file-type.txt
+          otool -L "$APP_BINARY" > Artifacts/packaged-app-linked-libraries.txt
+          ldid -e "$APP_BINARY" > Artifacts/packaged-app-entitlements.plist
+          Build/Scripts/validate-deb-artifact.sh "$PACKAGE_FILE" "$PACKAGE_MODE" "$APP_BINARY" Artifacts/packaged-app-entitlements.plist
+          shasum -a 256 "$PACKAGE_FILE" | tee Artifacts/SHA256SUMS.txt
+          {
+            echo "Package=$PACKAGE_ID"
+            echo "Version=$PRODUCT_VERSION-$PRODUCT_BUILD"
+            echo "Environment=$PACKAGE_MODE"
+            echo "Architecture=$(dpkg-deb -f "$PACKAGE_FILE" Architecture)"
+            echo "DebFile=$(basename "$PACKAGE_FILE")"
+          } > Artifacts/package-manifest.txt
+
+      - name: Upload environment-specific DEB and audit evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: InjectManager-0.1.31-Build131-${{ matrix.jailbreak_environment }}-DEB
+          path: |
+            Artifacts/*.deb
+            Artifacts/SHA256SUMS.txt
+            Artifacts/build-metadata.txt
+            Artifacts/package-manifest.txt
+            Artifacts/package-contents.txt
+            Artifacts/app-file-type.txt
+            Artifacts/app-linked-libraries.txt
+            Artifacts/packaged-app-file-type.txt
+            Artifacts/packaged-app-linked-libraries.txt
+            Artifacts/packaged-app-entitlements.plist
+          if-no-files-found: error
+          retention-days: 90

@@ -1,0 +1,1934 @@
+#if canImport(SwiftUI)
+import SwiftUI
+
+@MainActor
+private final class InventoryPresentationStore: ObservableObject {
+    @Published var applications: [InventoryApplication] = []
+    @Published var plugins: [InventoryPlugin] = []
+    @Published var managedPackages: [ManagedPackageRecord] = []
+    @Published var dpkgPackages: [InventoryDPKGPackage] = []
+    @Published var dpkgPackageScanMetadata: InventoryScanMetadata?
+    @Published var inventorySnapshotIsComplete = false
+    @Published var injectionPolicy = InventoryInjectionPolicy()
+    @Published var isScanningInventory = false
+    @Published var isSavingConfiguration = false
+    @Published var applicationStatus = "尚未扫描应用"
+    @Published var pluginStatus = "尚未扫描插件"
+    @Published var configurationStatus = "注入配置尚未部署"
+    @Published var lastError: String?
+    @Published var userSettings = UserSettings.defaults
+    @Published var isSavingSettings = false
+    @Published var recentJobs: [InstallJob] = []
+    @Published var reconciliationReports: [CrossStoreReconciliationReport] = []
+    @Published var recoveryStatus: String?
+    @Published var packageActionStatus: String?
+    @Published var inventoryBinaryEvidencePresentationByOwner: [String: [InventoryBinaryEvidencePresentation]] = [:]
+    @Published var detailBinaryEvidence: [String: [InventoryBinaryEvidencePresentation]] = [:]
+    @Published var isLoadingDetailEvidence = false
+    @Published var injectionAnalysisStatus: String?
+    private var detailEvidenceLoadsInFlight = Set<String>()
+    private var detailEvidenceGeneration: UInt64 = 0
+    private let packageActions: PackageActionService?
+    private let managedLifecycleWorkflow: ManagedPackageLifecycleWorkflow?
+    private let installJobs: InstallJobOrchestrator?
+    private let recoveryCoordinator: ManagedPackageRecoveryCoordinator?
+    private var pluginsByBundleID: [String: [InventoryPlugin]] = [:]
+    private var applicationsByBundleID: [String: InventoryApplication] = [:]
+    private let service: InventoryManagementService?
+    private var hasStartedEntryInventoryScan = false
+    private let settingsService: UserSettingsService?
+    private let configurationDeployment: CompatibilityConfigurationDeploymentCoordinator?
+    private let configurationStagingDirectory: URL?
+    init(service: InventoryManagementService?, settingsService: UserSettingsService?, configurationDeployment: CompatibilityConfigurationDeploymentCoordinator?, configurationStagingDirectory: URL?, packageActions: PackageActionService?, managedLifecycleWorkflow: ManagedPackageLifecycleWorkflow?, installJobs: InstallJobOrchestrator?, recoveryCoordinator: ManagedPackageRecoveryCoordinator?) {
+        self.service = service
+        self.settingsService = settingsService
+        self.configurationDeployment = configurationDeployment
+        self.configurationStagingDirectory = configurationStagingDirectory
+        self.packageActions = packageActions
+        self.managedLifecycleWorkflow = managedLifecycleWorkflow
+        self.installJobs = installJobs
+        self.recoveryCoordinator = recoveryCoordinator
+    }
+
+    func rejectJob(_ id: InstallJobID, code: String) async {
+        guard let installJobs, var job = try? await installJobs.find(id) else { return }
+        if job.state == .accepted { job = (try? await installJobs.apply(.inputIdentified, to: id)) ?? job }
+        if job.state == .packageClassified || job.state == .inputIdentified {
+            _ = try? await installJobs.apply(.rejected(code: code), to: id)
+        }
+        await loadRecentJobs()
+    }
+    func loadRecentJobs() async {
+        guard let installJobs else { return }
+        do { recentJobs = try await installJobs.recentJobs(limit: 100) }
+        catch { lastError = "读取任务历史失败：\(error.localizedDescription)" }
+    }
+    func refreshReconciliation() async {
+        guard let recoveryCoordinator else {
+            recoveryStatus = "恢复协调器未配置；当前环境无法读取受信任的 Managed 注入目录。"
+            reconciliationReports = []
+            return
+        }
+        do {
+            reconciliationReports = try await recoveryCoordinator.recoverAtStartup()
+            await loadRecentJobs()
+            recoveryStatus = reconciliationReports.isEmpty ? "没有新的待对账报告。" : "已刷新 \(reconciliationReports.count) 项对账报告。"
+        } catch {
+            recoveryStatus = "刷新对账报告失败：\(error.localizedDescription)"
+        }
+    }
+    func resolveReconciliation(_ report: CrossStoreReconciliationReport, as resolution: ManagedRecoveryResolution) async {
+        guard let recoveryCoordinator else { recoveryStatus = "恢复协调器未配置。"; return }
+        do {
+            try await recoveryCoordinator.resolve(journalID: report.journalID, as: resolution, userConfirmed: true)
+            reconciliationReports.removeAll { $0.journalID == report.journalID }
+            await loadRecentJobs()
+            recoveryStatus = "事务 \(report.journalID) 已按重新验证的证据完成状态确认。"
+        } catch {
+            recoveryStatus = "对账操作未执行：\(error.localizedDescription)"
+            await refreshReconciliation()
+        }
+    }
+    func setPackageActionStatus(_ value: String?) { packageActionStatus = value }
+    func uninstallDPKGPackage(_ package: InventoryDPKGPackage) async {
+        do {
+            guard let packageActions else { throw PackageActionError.localPackageNotHealthy }
+            let job = try await packageActions.uninstall(local: package, userConfirmed: true)
+            packageActionStatus = "DPKG Package 卸载\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
+            await load(); await loadRecentJobs()
+        } catch { packageActionStatus = "DPKG Package 卸载未完成：\(error.localizedDescription)"; await loadRecentJobs() }
+    }
+
+    func uninstall(_ plugin: InventoryPlugin) async {
+        do {
+            switch plugin.ownership {
+            case .injectManager:
+                guard let managedLifecycleWorkflow, let package = managedPackage(for: plugin) else { throw PackageActionError.localPackageNotHealthy }
+                let job = try await managedLifecycleWorkflow.uninstall(package: package, userConfirmed: true)
+                packageActionStatus = "Managed Package 卸载\(job.state == .completed ? "完成" : "未完成")\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
+            case .packageManager:
+                guard let package = dpkgPackages.first(where: { $0.packageIdentifier.caseInsensitiveCompare(plugin.packageIdentifier ?? "") == .orderedSame && ($0.architecture == "all" || plugin.architecture == nil || $0.architecture.caseInsensitiveCompare(plugin.architecture ?? "") == .orderedSame) }), let packageActions else { throw PackageActionError.localPackageNotHealthy }
+                let job = try await packageActions.uninstall(local: package, userConfirmed: true)
+                packageActionStatus = "DPKG Package 卸载\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
+            case .unknown:
+                throw PackageActionError.localPackageNotHealthy
+            }
+            await load()
+            await loadRecentJobs()
+        } catch { packageActionStatus = "Package 操作未完成：\(error.localizedDescription)"; await loadRecentJobs() }
+    }
+
+    private func deployEffectiveConfiguration(plugin: InventoryPlugin) async {
+        guard let configurationDeployment, let configurationStagingDirectory else {
+            configurationStatus = "管理配置已保存；E5/E6 部署入口未注入"
+            return
+        }
+        do {
+            let (_, receipt) = try await configurationDeployment.prepareAndDeploy(pluginIdentifier: plugin.identifier,
+                stagingDirectory: configurationStagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true))
+            configurationStatus = "E5 配置已合成；E6 已部署 \(receipt.completedOperationCount) 个配置文件。目标 APP 下次启动生效。"
+        } catch {
+            configurationStatus = "管理配置已保存；E5 配置准备或 E6 部署未完成：\(error.localizedDescription)"
+            lastError = configurationStatus
+        }
+    }
+
+    func load() async {
+        await loadRecentJobs()
+        if let settingsService {
+            do { userSettings = try await settingsService.load() }
+            catch { lastError = "读取设置失败，已阻止使用临时默认策略：\(error.localizedDescription)" }
+        }
+        guard let service else { return }
+        do {
+            let result = try await service.load()
+            applications = result.applications; plugins = result.plugins
+            managedPackages = try await service.managedPackages()
+            dpkgPackages = try await service.dpkgPackages()
+            dpkgPackageScanMetadata = try await service.dpkgPackageScanMetadata()
+            let completeness = try await service.inventorySnapshotCompleteness()
+            inventorySnapshotIsComplete = completeness?.isAuthoritative == true && completeness?.isComplete == true
+            injectionPolicy = try await service.injectionPolicy()
+            rebuildIndexes()
+            // Replay durable desired-state changes that were saved before an earlier
+            // E6 failure. Inventory must be loaded first so the compiler has current IDs.
+            if let configurationDeployment, let configurationStagingDirectory {
+                do {
+                    if let (_, receipt) = try await configurationDeployment.retryPending(
+                        stagingDirectory: configurationStagingDirectory.appendingPathComponent("recovery-\(UUID().uuidString)", isDirectory: true)) {
+                        configurationStatus = "已恢复待部署静态策略：E6 更新 \(receipt.completedOperationCount) 个 Filter；目标 APP 完全退出后重新启动生效。"
+                    }
+                } catch {
+                    configurationStatus = "存在待部署策略，自动恢复未完成：\(error.localizedDescription)"
+                }
+            }
+        } catch { lastError = "读取库存失败：\(error.localizedDescription)" }
+    }
+    func loadApplicationDetail(_ app: InventoryApplication) async {
+        let key = "app:\(app.bundleIdentifier.lowercased())"
+        guard detailBinaryEvidence[key] == nil, detailEvidenceLoadsInFlight.insert(key).inserted, let service else { return }
+        let generation = detailEvidenceGeneration
+        isLoadingDetailEvidence = true
+        defer { detailEvidenceLoadsInFlight.remove(key); isLoadingDetailEvidence = !detailEvidenceLoadsInFlight.isEmpty }
+        let records = await service.analyzeApplicationDetail(app)
+        // A scan may have replaced the inventory while this request was suspended.
+        // Never publish evidence against the previous inventory snapshot.
+        guard generation == detailEvidenceGeneration else { return }
+        detailBinaryEvidence[key] = records
+    }
+    func loadPluginDetail(_ plugin: InventoryPlugin) async {
+        let key = "plugin:\(plugin.identifier.lowercased())"
+        guard detailBinaryEvidence[key] == nil, detailEvidenceLoadsInFlight.insert(key).inserted, let service else { return }
+        let generation = detailEvidenceGeneration
+        isLoadingDetailEvidence = true
+        defer { detailEvidenceLoadsInFlight.remove(key); isLoadingDetailEvidence = !detailEvidenceLoadsInFlight.isEmpty }
+        let records = await service.analyzePluginDetail(plugin)
+        guard generation == detailEvidenceGeneration else { return }
+        detailBinaryEvidence[key] = records
+    }
+    func loadPackageDetail(_ packagePlugins: [InventoryPlugin]) async {
+        guard let service else { return }
+        let requested = packagePlugins.filter { detailBinaryEvidence["plugin:\($0.identifier.lowercased())"] == nil }
+        guard !requested.isEmpty else { return }
+        let keys = requested.map { "plugin:\($0.identifier.lowercased())" }
+        guard keys.allSatisfy({ !detailEvidenceLoadsInFlight.contains($0) }) else { return }
+        detailEvidenceLoadsInFlight.formUnion(keys)
+        let generation = detailEvidenceGeneration
+        isLoadingDetailEvidence = true
+        defer { detailEvidenceLoadsInFlight.subtract(keys); isLoadingDetailEvidence = !detailEvidenceLoadsInFlight.isEmpty }
+        let result = await service.analyzePackageDetail(requested)
+        guard generation == detailEvidenceGeneration else { return }
+        for (identifier, records) in result { detailBinaryEvidence["plugin:\(identifier)"] = records }
+    }
+    func prepareInjectionAnalysis(_ app: InventoryApplication) async {
+        guard let service else { injectionAnalysisStatus = "BIC 分析服务未配置。"; return }
+        injectionAnalysisStatus = "正在对目标 APP 与关联候选插件执行 BIC 深度分析…"
+        let records = await service.prepareInjectionAnalysis(application: app, candidates: plugins(for: app))
+        let available = records.reduce(0) { $0 + $1.availableCapabilities.count }
+        injectionAnalysisStatus = "目标分析完成：\(records.count) 个 Mach-O 证据项，\(available) 项能力覆盖。分析结果已写入 BIC；E1 输入流程仍独立执行。"
+    }
+
+    func scanOnSoftwareEntryIfNeeded() async {
+        guard service != nil, !hasStartedEntryInventoryScan else { return }
+        hasStartedEntryInventoryScan = true
+        await scanInventory(trigger: .pageEntry)
+    }
+    func scanInventory(trigger: BinaryIntelligenceScanTrigger = .userRefresh) async {
+        guard let service, !isScanningInventory else { return }
+        isScanningInventory = true; defer { isScanningInventory = false }
+        do {
+            let report = try await service.scanInventory(trigger: trigger); await load()
+            detailEvidenceGeneration &+= 1
+            inventoryBinaryEvidencePresentationByOwner = report.binaryEvidencePresentationByOwner
+            detailBinaryEvidence.removeAll()
+            let summary = "统一扫描：APP \(report.applications.count) · 插件 \(report.plugins.count) · DPKG 软件包 \(report.dpkgPackageCount) · Managed 对账 \(report.managedReconciliation.checkedPackageCount) 个"
+            applicationStatus = summary + (report.isComplete ? " · 完整" : " · 部分结果/需复核")
+            pluginStatus = summary + " · \(report.warnings.count) 项提示"
+        } catch { let message = "统一库存扫描失败：\(error.localizedDescription)"; applicationStatus = message; pluginStatus = message; lastError = message }
+    }
+    var visibleApplications: [InventoryApplication] {
+        userSettings.applicationDisplay.showSystemApplications ? applications : applications.filter { !$0.isSystemApplication }
+    }
+    func updateSettings(_ mutate: (inout UserSettings) -> Void) async {
+        guard let settingsService else { lastError = "设置服务未初始化。"; return }
+        isSavingSettings = true; defer { isSavingSettings = false }
+        var updated = userSettings; mutate(&updated)
+        do { try await settingsService.update(updated); userSettings = updated }
+        catch { lastError = "保存设置失败：\(error.localizedDescription)" }
+    }
+    private func rebuildIndexes() {
+        var pluginIndex: [String: [InventoryPlugin]] = [:]
+        for plugin in plugins { for id in Set(plugin.associatedBundleIdentifiers + plugin.extendedAssociatedBundleIdentifiers) { pluginIndex[id.lowercased(), default: []].append(plugin) } }
+        pluginsByBundleID = pluginIndex
+        applicationsByBundleID = Dictionary(applications.map { ($0.bundleIdentifier.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+    }
+    func plugins(for app: InventoryApplication) -> [InventoryPlugin] { pluginsByBundleID[app.bundleIdentifier.lowercased()] ?? [] }
+    func applications(for plugin: InventoryPlugin) -> [InventoryApplication] {
+        let ids = Set((plugin.associatedBundleIdentifiers + plugin.extendedAssociatedBundleIdentifiers).map { $0.lowercased() })
+        return ids.compactMap { applicationsByBundleID[$0] }.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+    func managedPackage(for plugin: InventoryPlugin) -> ManagedPackageRecord? {
+        guard let id = plugin.managedPackageIdentifier else { return nil }
+        return managedPackages.first { $0.managedPackageIdentifier == id }
+    }
+    func packagePlugins(for plugin: InventoryPlugin) -> [InventoryPlugin] {
+        plugins.filter { $0.packageGroupIdentifier == plugin.packageGroupIdentifier }
+    }
+    func packageGlobalEnabled(_ plugins: [InventoryPlugin]) -> Bool {
+        !plugins.isEmpty && plugins.allSatisfy { injectionPolicy.globalEnabled(pluginIdentifier: $0.identifier) }
+    }
+    func setPackageGlobal(_ value: Bool, plugins: [InventoryPlugin]) async {
+        guard let service, !plugins.isEmpty else { return }
+        isSavingConfiguration = true; defer { isSavingConfiguration = false }
+        do {
+            // The UI exposes one Package switch. Persist the same Package intent to
+            // every Plugin identity contained by that Package; app overrides remain untouched.
+            try await service.setPackageGlobalEnabled(value, pluginIdentifiers: plugins.map(\.identifier))
+            injectionPolicy = try await service.injectionPolicy()
+            guard let configurationDeployment, let configurationStagingDirectory else {
+                configurationStatus = "Package 策略已保存；静态 Filter/E6 部署入口未注入。"
+                return
+            }
+            do {
+                let (_, receipt) = try await configurationDeployment.prepareAndDeploy(pluginIdentifiers: plugins.map(\.identifier),
+                    stagingDirectory: configurationStagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true))
+                configurationStatus = "Package 静态 Filter 策略已部署：更新 \(receipt.completedOperationCount) 个配置文件；完全退出目标 APP 后重新启动生效。"
+            } catch {
+                configurationStatus = "Package 开关数据已保存，但静态 Filter 部署失败；现有 APP 注入行为尚未改变：\(error.localizedDescription)"
+                lastError = configurationStatus
+            }
+        } catch { lastError = "保存 Package 全局开关数据失败：\(error.localizedDescription)" }
+    }
+    func appEnabled(_ plugin: InventoryPlugin, app: InventoryApplication) -> Bool {
+        injectionPolicy.effectiveEnabled(pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier)
+    }
+    /// The APP switch edits the APP override intent, not the combined effective state.
+    /// This keeps an APP-level allow visible while the Package master gate is OFF.
+    func appPreferenceEnabled(_ plugin: InventoryPlugin, app: InventoryApplication) -> Bool {
+        injectionPolicy.appOverride(pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier) ?? true
+    }
+    func appPolicySummary(_ plugin: InventoryPlugin, app: InventoryApplication) -> String {
+        if !injectionPolicy.globalEnabled(pluginIdentifier: plugin.identifier) {
+            return "Package 全局关闭 · APP 设置保留但暂不生效"
+        }
+        if let override = injectionPolicy.appOverride(pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier) {
+            return override ? "APP 独立开启" : "APP 独立关闭"
+        }
+        return "跟随 Package 全局开关"
+    }
+    func hasAppOverride(_ plugin: InventoryPlugin, app: InventoryApplication) -> Bool { injectionPolicy.appOverride(pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier) != nil }
+
+    func setAppOverride(_ value: Bool?, plugin: InventoryPlugin, app: InventoryApplication) async {
+        guard let service else { return }; isSavingConfiguration = true; defer { isSavingConfiguration = false }
+        do { try await service.setApplicationPluginEnabled(value, pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier); injectionPolicy = try await service.injectionPolicy(); await deployEffectiveConfiguration(plugin: plugin) }
+        catch { lastError = "保存 APP 级开关失败：\(error.localizedDescription)" }
+    }
+    func replaceExtended(_ selected: Set<String>, plugin: InventoryPlugin) async throws {
+        guard let service else { throw InjectionConfigurationError.pluginNotFound(plugin.identifier) }
+        try await service.replaceExtendedAssociations(selected, pluginIdentifier: plugin.identifier)
+        // Refresh the shared APP + Plugin snapshot together. The APP list badge,
+        // Package association count, and APP × Plugin controls all derive from these
+        // same persisted relations rather than page-local copies.
+        let loaded = try await service.load()
+        applications = loaded.applications
+        plugins = loaded.plugins
+        injectionPolicy = try await service.injectionPolicy()
+        rebuildIndexes()
+        configurationStatus = "扩展关联已保存；应用列表、插件 Package 关联统计和 APP × Plugin 默认策略已同步。"
+        if let refreshed = plugins.first(where: { $0.identifier == plugin.identifier }) { await deployEffectiveConfiguration(plugin: refreshed) }
+    }
+}
+
+public struct InjectManagerRootView: View {
+    @State private var selectedTab = 0
+    @StateObject private var store: InventoryPresentationStore
+    @State private var isImporting = false
+    @State private var importMessage: String?
+    @State private var pendingTargetBundleID: String?
+    @State private var pendingManagedInstall: PreparedManagedPackageInstall?
+    @State private var pendingManagedJobID: InstallJobID?
+    @State private var pendingManagedUpdate: PreparedManagedPackageUpdate?
+    @State private var pendingManagedPackageUpdate: ManagedPackageRecord?
+    @State private var pendingManagedOperation: InstallJobOperation = .update
+    @State private var showManagedInstallConfirmation = false
+    @State private var managedInstallConfirmationMessage = ""
+    private let inputIntakeService: E1InputIntakeService?
+    private let inputAnalysisService: E1PackageAnalysisService?
+    private let debRoutingService: DEBRoutingPolicyService?
+    private let debPayloadExtractor: DEBArchiveValidator?
+    private let dpkgPathOwnershipInspector: DPKGFileOwnershipInspector?
+    private let environmentProfileService: EnvironmentProfileService?
+    private let e2PreflightWorkflow: E2PreflightWorkflow?
+    private let e2ProductionEvidenceProvider: E2ProductionEvidenceProvider?
+    private let managedPackageWorkflow: ManagedPackageInstallWorkflow?
+    private let managedPackageLifecycleWorkflow: ManagedPackageLifecycleWorkflow?
+    private let managedInjectionDirectory: URL?
+    private let repositoryCatalog: (any RepositoryCatalogRepository)?
+    private let e9CatalogPublisher: E9RepositoryCatalogPublisher?
+    private let e9ManagedIdentityReader: E9ManagedPackageIdentityReader?
+    private let onE9CatalogMutation: () async -> Void
+    private let repositoryRefresh: RepositoryIndexRefreshService?
+    private let repositoryDownloader: RepositoryPackageDownloadService?
+    private let repositoryDownloadDirectory: URL?
+    private let managedRepositoryUpdateWorkflow: ManagedRepositoryUpdateWorkflow?
+
+    public init(inventoryService: InventoryManagementService? = nil, inputIntakeService: E1InputIntakeService? = nil,
+                inputAnalysisService: E1PackageAnalysisService? = nil,
+                debRoutingService: DEBRoutingPolicyService? = nil, debPayloadExtractor: DEBArchiveValidator? = nil,
+                dpkgPathOwnershipInspector: DPKGFileOwnershipInspector? = nil,
+                environmentProfileService: EnvironmentProfileService? = nil,
+                e2PreflightWorkflow: E2PreflightWorkflow? = nil,
+                e2ProductionEvidenceProvider: E2ProductionEvidenceProvider? = nil,
+                configurationDeployment: CompatibilityConfigurationDeploymentCoordinator? = nil,
+                configurationStagingDirectory: URL? = nil, userSettingsService: UserSettingsService? = nil,
+                repositoryCatalog: (any RepositoryCatalogRepository)? = nil, repositoryRefresh: RepositoryIndexRefreshService? = nil,
+                e9CatalogPublisher: E9RepositoryCatalogPublisher? = nil, e9ManagedIdentityReader: E9ManagedPackageIdentityReader? = nil,
+                onE9CatalogMutation: @escaping () async -> Void = {},
+                repositoryDownloader: RepositoryPackageDownloadService? = nil, repositoryDownloadDirectory: URL? = nil,
+                managedRepositoryUpdateWorkflow: ManagedRepositoryUpdateWorkflow? = nil,
+                managedPackageWorkflow: ManagedPackageInstallWorkflow? = nil, managedInjectionDirectory: URL? = nil,
+                packageActions: PackageActionService? = nil, managedPackageLifecycleWorkflow: ManagedPackageLifecycleWorkflow? = nil,
+                installJobs: InstallJobOrchestrator? = nil, recoveryCoordinator: ManagedPackageRecoveryCoordinator? = nil) {
+        _store = StateObject(wrappedValue: InventoryPresentationStore(service: inventoryService, settingsService: userSettingsService,
+            configurationDeployment: configurationDeployment, configurationStagingDirectory: configurationStagingDirectory,
+            packageActions: packageActions, managedLifecycleWorkflow: managedPackageLifecycleWorkflow, installJobs: installJobs, recoveryCoordinator: recoveryCoordinator))
+        self.inputIntakeService = inputIntakeService
+        self.inputAnalysisService = inputAnalysisService
+        self.debRoutingService = debRoutingService
+        self.debPayloadExtractor = debPayloadExtractor
+        self.dpkgPathOwnershipInspector = dpkgPathOwnershipInspector
+        self.environmentProfileService = environmentProfileService
+        self.e2PreflightWorkflow = e2PreflightWorkflow
+        self.e2ProductionEvidenceProvider = e2ProductionEvidenceProvider
+        self.managedPackageWorkflow = managedPackageWorkflow
+        self.managedPackageLifecycleWorkflow = managedPackageLifecycleWorkflow
+        self.managedInjectionDirectory = managedInjectionDirectory
+        self.repositoryCatalog = repositoryCatalog
+        self.e9CatalogPublisher = e9CatalogPublisher
+        self.e9ManagedIdentityReader = e9ManagedIdentityReader
+        self.onE9CatalogMutation = onE9CatalogMutation
+        self.repositoryRefresh = repositoryRefresh
+        self.repositoryDownloader = repositoryDownloader
+        self.repositoryDownloadDirectory = repositoryDownloadDirectory
+        self.managedRepositoryUpdateWorkflow = managedRepositoryUpdateWorkflow
+    }
+    public var body: some View {
+        TabView(selection: $selectedTab) {
+            NavigationView { ApplicationsInventoryPage(store: store, onImport: { target in pendingTargetBundleID = target; isImporting = true }) }
+                .tabItem { Label("应用", systemImage: "app.badge") }.tag(0)
+            NavigationView { PluginsInventoryPage(store: store, onManagedUpdate: { package, operation in
+                pendingManagedPackageUpdate = package; pendingManagedOperation = operation; isImporting = true
+            }) }.tabItem { Label("插件", systemImage: "puzzlepiece.extension") }.tag(1)
+            NavigationView { SourcesInventoryPage(store: store, catalog: repositoryCatalog, refreshService: repositoryRefresh,
+                e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
+                onCatalogMutation: onE9CatalogMutation,
+                downloader: repositoryDownloader, downloadDirectory: repositoryDownloadDirectory,
+                managedUpdateWorkflow: managedRepositoryUpdateWorkflow,
+                onInstall: { url, package, operation in Task { await processInputURLs([url], target: nil, operation: operation, remotePackage: package, userConfirmed: true) } },
+                onUninstall: { package in Task { await store.uninstallDPKGPackage(package) } }) }
+                .tabItem { Label("软件源", systemImage: "shippingbox") }.tag(2)
+            NavigationView { SettingsInventoryPage(store: store) }.tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
+        }
+        .onAppear { Task { await store.load(); await store.scanOnSoftwareEntryIfNeeded(); await store.refreshReconciliation() } }
+        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                let target = pendingTargetBundleID
+                let updatePackage = pendingManagedPackageUpdate
+                let updateOperation = pendingManagedOperation
+                pendingManagedPackageUpdate = nil
+                Task { await processInputURLs(urls, target: target, operation: updatePackage == nil ? .install : updateOperation, userConfirmed: updatePackage == nil, managedPackageToUpdate: updatePackage) }
+            case .failure(let error): importMessage = error.localizedDescription; pendingTargetBundleID = nil; pendingManagedPackageUpdate = nil
+            }
+        }
+        .confirmationDialog("确认安装 Managed Package？", isPresented: $showManagedInstallConfirmation, titleVisibility: .visible) {
+            Button(pendingManagedUpdate == nil ? "确认安装" : (pendingManagedOperation == .reinstall ? "确认重新安装" : "确认更新")) {
+                if let update = pendingManagedUpdate, let managedPackageLifecycleWorkflow {
+                    Task {
+                        do {
+                            let job = try await managedPackageLifecycleWorkflow.update(package: update.package, newRecord: update.newRecord,
+                                manifest: update.manifest, plan: update.plan, jobID: update.jobID, userConfirmed: true)
+                            await store.load(); await store.loadRecentJobs()
+                            store.setPackageActionStatus("Managed Package · \(pendingManagedOperation.rawValue) · \(job.state.rawValue) · Job \(job.id.rawValue)")
+                            importMessage = "Managed Package\(pendingManagedOperation == .reinstall ? " 重新安装" : " 更新")\(job.state == .completed ? "完成" : "未完成")。\nPackage：\(update.package.managedPackageIdentifier)\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
+                        } catch { store.setPackageActionStatus("Managed Package 操作失败：\(error.localizedDescription)"); importMessage = error.localizedDescription; await store.loadRecentJobs() }
+                        pendingManagedUpdate = nil; pendingManagedInstall = nil; pendingManagedJobID = nil
+                    }
+                } else if let prepared = pendingManagedInstall, let jobID = pendingManagedJobID, let managedPackageWorkflow {
+                    Task {
+                        do {
+                            let receipt = try await managedPackageWorkflow.install(prepared, jobID: jobID, userConfirmed: true)
+                            importMessage = "Managed Package 安装成功。\nPackage：\(prepared.manifest.managedPackageIdentifier)\nReceipt：\(receipt.receiptIdentifier)\nE8 已在 E6 验证后登记。"
+                        } catch { importMessage = error.localizedDescription }
+                        pendingManagedInstall = nil; pendingManagedJobID = nil; await store.loadRecentJobs()
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {
+                if let prepared = pendingManagedInstall {
+                    importMessage = "已取消安装确认。\n\(prepared.manifest.managedPackageIdentifier) 尚未写入系统目录。"
+                } else if let update = pendingManagedUpdate {
+                    importMessage = "已取消 Managed Package 更新确认。\n\(update.package.managedPackageIdentifier) 未执行文件替换。"
+                }
+                if let jobID = pendingManagedJobID, let managedPackageWorkflow { Task { try? await managedPackageWorkflow.cancel(jobID: jobID); await store.loadRecentJobs() } }
+                pendingManagedInstall = nil; pendingManagedUpdate = nil; pendingManagedJobID = nil
+            }
+        } message: { Text(managedInstallConfirmationMessage) }
+        .alert("输入处理结果", isPresented: Binding(get: { importMessage != nil }, set: { if !$0 { importMessage = nil } })) {
+            Button("好", role: .cancel) { importMessage = nil }
+        } message: { Text(importMessage ?? "") }
+        .alert("配置处理提示", isPresented: Binding(get: { store.lastError != nil }, set: { if !$0 { store.lastError = nil } })) {
+            Button("好", role: .cancel) { store.lastError = nil }
+        } message: { Text(store.lastError ?? "") }
+    }
+
+    /// `conversionOutcomesBySourceSHA256` is the E2-to-Application seam. Until a real E2
+    /// executor is integrated, callers leave it empty; absence means not attempted and must
+    /// never be interpreted as `definitiveFailure`.
+    @MainActor
+    private func processInputURLs(_ urls: [URL], target: String?, operation: InstallJobOperation = .importPackage,
+                                  remotePackage: RepositoryPackageRecord? = nil, userConfirmed: Bool = false,
+                                  managedPackageToUpdate: ManagedPackageRecord? = nil,
+                                  conversionOutcomesBySourceSHA256: [String: DEBConversionRouteOutcome] = [:]) async {
+        guard let inputIntakeService else { importMessage = "E1 输入服务未初始化。"; pendingTargetBundleID = nil; return }
+        var acceptedJobID: InstallJobID?
+        do {
+            let accepted = try await inputIntakeService.accept(urls, suggestedTargetBundleIdentifier: target, operation: operation,
+                repositorySourceProvenance: remotePackage.map(E1RepositorySourceProvenance.init(repositoryPackage:)))
+            acceptedJobID = accepted.job.id
+            let targetLine = target.map { "建议目标：\($0)" } ?? "未预选目标 APP"
+            if let inputAnalysisService {
+                let analysis = try await inputAnalysisService.analyze(accepted, depth: .full)
+                let summaries = analysis.inputs.map { item -> String in
+                    if let deb = item.debEvidence {
+                        return "\(item.stagedRelativePath)：DEB \(deb.integrity.rawValue) · \(deb.businessType.rawValue) · \(deb.layout.rawValue) · 组件 \(deb.components.count)"
+                    }
+                    return "\(item.stagedRelativePath)：\(item.businessType.rawValue) · 组件 \(item.components.count)"
+                }.joined(separator: "\n")
+                let pluginGroupSummary = analysis.pluginGroups.map { group in
+                    "Plugin 候选：Dylib \(group.dylibPaths.count) · Filter Plist \(group.plistPaths.count) · \(group.pairingStatus.rawValue) · Targets \(group.filterTargetIdentifiers.joined(separator: ","))"
+                }.joined(separator: "\n")
+                let batchSummary = "E1 批次：\(analysis.batchComposition.rawValue) · 分类：\(analysis.businessType.rawValue) · 置信度：\(analysis.classificationConfidence.rawValue)"
+                let completeSummary = [batchSummary, summaries, pluginGroupSummary].filter { !$0.isEmpty }.joined(separator: "\n")
+                if analysis.batchComposition == .mixedInputs || analysis.batchComposition == .multipleArchives || analysis.batchComposition == .multipleDEBs {
+                    await store.rejectJob(accepted.job.id, code: "E1_BATCH_COMPOSITION_REQUIRES_SPLIT")
+                    importMessage = "当前选择包含不同输入类型或多个独立归档/DEB。E1 会保留全部识别证据，但一个 InstallJob 不合并多个独立 Package；请按单个 ZIP、单个 DEB 或同一组独立 Dylib/Filter Plist 重新选择。\n\(completeSummary)"
+                    pendingTargetBundleID = nil
+                    return
+                }
+                if analysis.inputs.contains(where: { $0.debEvidence != nil }) {
+                    guard analysis.classificationConfidence == .decisive || analysis.classificationConfidence == .corroborating else {
+                        await store.rejectJob(accepted.job.id, code: "E1_DEB_BUSINESS_CLASSIFICATION_UNRESOLVED")
+                        importMessage = "E1 尚未获得足够证据确认 DEB 完整性或 Plugin/Software 业务分类；禁止自动进入 DPKG 或 Managed。请检查归档结构、Mach-O 证据及 Payload 组件后重新分析。\n\(completeSummary)"
+                        pendingTargetBundleID = nil
+                        return
+                    }
+                    guard analysis.inputs.count == 1, analysis.inputs.first?.debEvidence != nil else {
+                        await store.rejectJob(accepted.job.id, code: "E1_MULTIPLE_PACKAGE_BATCH_REQUIRES_SPLIT")
+                        importMessage = "一个安装任务只能对应一个 DEB Package。当前选择包含多个 DEB 或混合输入，E1 已完成识别但不会把多个 Package 合并路由。请拆分为独立批次。\n\(completeSummary)"
+                        pendingTargetBundleID = nil
+                        return
+                    }
+                    if managedPackageToUpdate != nil {
+                        await store.rejectJob(accepted.job.id, code: "MANAGED_UPDATE_INPUT_NOT_SUPPORTED")
+                        importMessage = "Managed Package 更新拒绝将 DEB 输入转交 DPKG。当前 Managed 原子替换只接受已支持的插件载荷格式；未执行卸载、覆盖或安装。"
+                        pendingTargetBundleID = nil
+                        return
+                    }
+                    guard let debRoutingService, let environmentProfileService else {
+                        importMessage = "DEB 已完成 E1 预检，但 E7 环境画像或 DEB 路由服务未注入；未执行安装。\n任务：\(accepted.job.id.rawValue)\n\(completeSummary)"
+                        pendingTargetBundleID = nil
+                        return
+                    }
+                    let environment = try await environmentProfileService.profileAndPublish()
+                    // E1 + E7 decide the lane first. E2 is consulted only for complete
+                    // packages explicitly routed to conversion; compatible DPKG inputs and
+                    // incomplete Managed candidates must not be re-analysed by E2.
+                    let decisions = try await debRoutingService.decide(e1Result: analysis, environment: environment,
+                        conversionOutcomesBySourceSHA256: conversionOutcomesBySourceSHA256)
+                    var e2PreflightLines: [String] = []
+                    if let e2PreflightWorkflow, let e2ProductionEvidenceProvider {
+                        let deviceSnapshot = await environmentProfileService.deviceEnvironmentSnapshot()
+                        let completeSources = analysis.inputs.compactMap(\.debEvidence).filter { $0.integrity == .complete }
+                        for source in completeSources {
+                            let sourceDigest = source.provenance.sourceSHA256
+                            guard decisions.decisions.contains(where: {
+                                $0.action == .convertWholeDEBWithE2 && $0.sourceSHA256?.caseInsensitiveCompare(sourceDigest ?? "") == .orderedSame
+                            }) else { continue }
+                            do {
+                                let packageEvidence = e2ProductionEvidenceProvider.packageEvidence(manifest: accepted.manifest,
+                                    analysis: analysis, source: source)
+                                let binaryEvidence = try await e2ProductionEvidenceProvider.prepareBinaryEvidence(manifest: accepted.manifest,
+                                    analysis: analysis, source: source)
+                                let preflight = try await e2PreflightWorkflow.execute(taskIdentifier: accepted.job.id.rawValue,
+                                    manifest: accepted.manifest, analysis: analysis, source: source, environment: deviceSnapshot,
+                                    binaryEvidence: binaryEvidence, packageEvidence: packageEvidence)
+                                let persisted = preflight.persistedEvidence == nil ? "未形成可持久化的完整预检证据" : "E2 预检证据已持久化"
+                                e2PreflightLines.append("E2 非转换预检 / \(source.packageIdentifier ?? sourceDigest ?? "DEB")：\(preflight.assessment.status.rawValue) · \(persisted)\n\(preflight.assessment.diagnostics.joined(separator: "；"))")
+                            } catch {
+                                // E2 is advisory and non-mutating. It cannot change E1/E7's
+                                // lane decision or be misreported as an actual conversion failure.
+                                e2PreflightLines.append("E2 非转换预检失败：\(error.localizedDescription)。未执行转换，也未改变 E1/E7 路由。")
+                            }
+                        }
+                    }
+                    let decisionLines = decisions.decisions.map { decision in
+                        "\(decision.businessType.rawValue) / \(decision.integrity.rawValue) → \(decision.action.rawValue) · \(decision.reason.rawValue)\n\(decision.diagnostics.joined(separator: "；"))"
+                    }
+                    let routeLines = (e2PreflightLines + decisionLines).joined(separator: "\n\n")
+                    let routeDecision = decisions.decisions.first(where: { $0.jobIdentifier == accepted.job.id.rawValue })
+                    if remotePackage == nil, userConfirmed, let packageActions,
+                       let decision = routeDecision,
+                       decision.installationOwner == .dpkgPackage,
+                       (decision.action == .installOriginalWithDPKG || decision.action == .installConvertedDEBWithDPKG),
+                       let debEvidence = analysis.inputs.compactMap(\.debEvidence).first {
+                        let relativePath = analysis.inputs.first(where: { $0.debEvidence != nil })?.stagedRelativePath
+                            ?? accepted.manifest.files.first?.relativePath ?? ""
+                        let stagedDEB = accepted.stagedDirectory.appendingPathComponent(relativePath)
+                        let job = try await packageActions.installLocal(evidence: debEvidence, decision: decision,
+                            stagedDEB: stagedDEB, userConfirmed: true)
+                        await store.load(); await store.loadRecentJobs()
+                        store.setPackageActionStatus("\(debEvidence.packageIdentifier ?? "Local DEB") · local DPKG · \(job.state.rawValue) · Job \(job.id.rawValue)")
+                        importMessage = "本地完整 DEB 已交由系统 DPKG 执行。\nPackage：\(debEvidence.packageIdentifier ?? "未知") · \(debEvidence.version ?? "未知")\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)\n\n\(routeLines)"
+                    } else if let remotePackage, userConfirmed, let packageActions,
+                       let decision = routeDecision, decision.installationOwner == .dpkgPackage {
+                        let job: InstallJob
+                        let stagedDEB = accepted.stagedDirectory.appendingPathComponent(analysis.inputs.first(where: { $0.debEvidence != nil })?.stagedRelativePath ?? accepted.manifest.files.first?.relativePath ?? "")
+                        switch operation {
+                        case .install:
+                            job = try await packageActions.install(remote: remotePackage, decision: decision, downloadedDEB: stagedDEB, userConfirmed: true)
+                        case .update:
+                            guard let local = store.dpkgPackages.first(where: { $0.packageIdentifier.caseInsensitiveCompare(remotePackage.packageIdentifier) == .orderedSame }) else { throw PackageActionError.identityMismatch }
+                            job = try await packageActions.update(remote: remotePackage, local: local, decision: decision, downloadedDEB: stagedDEB, userConfirmed: true)
+                        case .reinstall:
+                            guard let local = store.dpkgPackages.first(where: { $0.packageIdentifier.caseInsensitiveCompare(remotePackage.packageIdentifier) == .orderedSame }) else { throw PackageActionError.identityMismatch }
+                            job = try await packageActions.reinstall(remote: remotePackage, local: local, decision: decision, downloadedDEB: stagedDEB, userConfirmed: true)
+                        default: throw PackageActionError.routingDecisionRejected
+                        }
+                        await store.load(); await store.loadRecentJobs()
+                        store.setPackageActionStatus("\(remotePackage.packageIdentifier) · \(operation.rawValue) · \(job.state.rawValue) · Job \(job.id.rawValue)")
+                        importMessage = "Package 操作已执行。\n\(remotePackage.packageIdentifier) · \(remotePackage.version)\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)\n\n\(routeLines)"
+                    } else if remotePackage == nil, userConfirmed,
+                              let decision = routeDecision, decision.action == .managedPackageAdmissionRequired,
+                              let debEvidence = analysis.inputs.compactMap(\.debEvidence).first,
+                              let debPayloadExtractor, let dpkgPathOwnershipInspector,
+                              let managedPackageWorkflow, let managedInjectionDirectory {
+                        let conversionOutcome = debEvidence.provenance.sourceSHA256.flatMap { conversionOutcomesBySourceSHA256[$0] } ?? .notAttempted
+                        let directIncompletePlugin = debEvidence.integrity == .incompleteUsable && conversionOutcome == .notAttempted
+                        let completePluginConversionFallback = debEvidence.integrity == .complete && conversionOutcome == .definitiveFailure
+                        guard debEvidence.businessType == .plugin,
+                              directIncompletePlugin || completePluginConversionFallback else {
+                            await store.rejectJob(accepted.job.id, code: "LOCAL_PLUGIN_DEB_MANAGED_ROUTE_NOT_CONFIRMED")
+                            importMessage = "本地插件 DEB 未满足非完整插件直达 Managed，或完整 DEB 经 E2 明确失败的条件。\n\(routeLines)"
+                            pendingTargetBundleID = nil
+                            return
+                        }
+                        let sourceURL = accepted.stagedDirectory.appendingPathComponent(analysis.inputs.first(where: { $0.debEvidence != nil })?.stagedRelativePath ?? "")
+                        let payloadRoot = accepted.stagedDirectory.appendingPathComponent(".managed-local-deb-payload-\(UUID().uuidString)", isDirectory: true)
+                        let extraction = try await debPayloadExtractor.extractVerifiedPluginPayload(from: sourceURL,
+                            expectedEvidence: debEvidence, to: payloadRoot)
+                        let preparation = try await managedPackageWorkflow.prepareLocalPluginDEB(intake: accepted,
+                            evidence: debEvidence, extraction: extraction, injectionDirectory: managedInjectionDirectory,
+                            conversionOutcome: conversionOutcome)
+                        guard let prepared = preparation.preparedInstall else {
+                            if preparation.route == .nonGreenRequired {
+                                importMessage = "本地插件 DEB 已进入 Managed Production Path。\n任务：\(accepted.job.id.rawValue)\n复用 E1 已完成分析组件：\(analysis.components.count)\n\(preparation.diagnostics.joined(separator: "\n"))\n\n当前 E3/E4 决策与 E5 Plist 生成/预览/提交尚未接入，不会自动安装。\n\(routeLines)"
+                            } else {
+                                await store.rejectJob(accepted.job.id, code: "LOCAL_PLUGIN_DEB_MANAGED_PREPARATION_REJECTED")
+                                importMessage = "本地完整插件 DEB 未通过 Managed 载荷准备。\n\(preparation.diagnostics.joined(separator: "\n"))\n\n\(routeLines)"
+                            }
+                            pendingTargetBundleID = nil
+                            return
+                        }
+                        let ownership = await dpkgPathOwnershipInspector.inspect(
+                            paths: prepared.plan.operations.map(\.destinationPath), environment: environment.environment)
+                        let destinationRoot = managedInjectionDirectory.standardizedFileURL.path
+                        let pathsSupported = prepared.plan.operations.allSatisfy { operation in
+                            let path = URL(fileURLWithPath: operation.destinationPath).standardizedFileURL
+                            return path.deletingLastPathComponent().path == destinationRoot &&
+                                path.lastPathComponent == URL(fileURLWithPath: path.lastPathComponent).lastPathComponent
+                        }
+                        guard ownership.isClear, pathsSupported else {
+                            await store.rejectJob(accepted.job.id, code: "LOCAL_PLUGIN_DEB_MANAGED_ADMISSION_REJECTED")
+                            importMessage = "本地插件 DEB 未通过目标路径/DPKG 文件归属检查；未执行 Managed 安装。\n\(ownership.diagnostics.joined(separator: "\n"))"
+                            pendingTargetBundleID = nil
+                            return
+                        }
+                        pendingManagedInstall = prepared; pendingManagedUpdate = nil; pendingManagedJobID = accepted.job.id
+                        pendingManagedOperation = .install
+                        managedInstallConfirmationMessage = "本地\(directIncompletePlugin ? "非完整插件 DEB · Managed 自身安装" : "完整插件 DEB · E2 明确失败后 Managed 回退")\nGreen Path · Plist 来源：\(prepared.plistProvenance == .native ? "Native" : "InjectManagerGenerated")\n\(prepared.manifest.managedPackageIdentifier)\n组件数：\(prepared.manifest.components.count)\nDPKG 文件归属：\(ownership.state.rawValue)\n\(preparation.diagnostics.joined(separator: "\n"))"
+                        showManagedInstallConfirmation = true
+                        importMessage = "本地插件 DEB 已通过 Managed 准入，等待用户确认 E6 部署。\n\(routeLines)"
+                    } else if let remotePackage, userConfirmed,
+                              let decision = routeDecision, decision.action == .managedPackageAdmissionRequired,
+                              let debEvidence = analysis.inputs.compactMap(\.debEvidence).first,
+                              let debPayloadExtractor, let dpkgPathOwnershipInspector,
+                              let managedPackageWorkflow, let managedInjectionDirectory {
+                        guard remotePackage.trust == .authenticated,
+                              let source = accepted.manifest.repositorySourceProvenance,
+                              source.matchesManagedFallback(debEvidence) else {
+                            await store.rejectJob(accepted.job.id, code: "REMOTE_MANAGED_DEB_SOURCE_IDENTITY_MISMATCH")
+                            importMessage = "远程 DEB 与已认证软件源索引的 SHA256/大小/包身份不匹配；拒绝 Managed 接管。\n\(routeLines)"
+                            pendingTargetBundleID = nil
+                            return
+                        }
+                        let payloadRoot = accepted.stagedDirectory.appendingPathComponent(".managed-deb-payload-\(UUID().uuidString)", isDirectory: true)
+                        let conversionOutcome = debEvidence.provenance.sourceSHA256.flatMap { conversionOutcomesBySourceSHA256[$0] } ?? .notAttempted
+                        let extraction = try await debPayloadExtractor.extractVerifiedPluginPayload(from: accepted.stagedDirectory.appendingPathComponent(analysis.inputs.first(where: { $0.debEvidence != nil })?.stagedRelativePath ?? ""),
+                            expectedEvidence: debEvidence, to: payloadRoot)
+                        let preparation = try await managedPackageWorkflow.prepareRepositoryPluginDEB(intake: accepted,
+                            repositoryPackage: remotePackage, evidence: debEvidence, extraction: extraction,
+                            injectionDirectory: managedInjectionDirectory, conversionOutcome: conversionOutcome)
+                        guard let prepared = preparation.preparedInstall else {
+                            if preparation.route == .nonGreenRequired {
+                                importMessage = "远程插件 DEB 已进入 Managed Production Path。\n任务：\(accepted.job.id.rawValue)\n复用 E1 已完成分析组件：\(analysis.components.count)\n\(preparation.diagnostics.joined(separator: "\n"))\n\n当前 E3/E4 决策与 E5 Plist 生成/预览/提交尚未接入，不会自动安装。\n\(routeLines)"
+                            } else {
+                                await store.rejectJob(accepted.job.id, code: "REMOTE_MANAGED_DEB_PREPARATION_REJECTED")
+                                importMessage = "远程插件 DEB 未通过 Managed 载荷准备。\n\(preparation.diagnostics.joined(separator: "\n"))\n\n\(routeLines)"
+                            }
+                            pendingTargetBundleID = nil
+                            return
+                        }
+                        let ownership = await dpkgPathOwnershipInspector.inspect(
+                            paths: prepared.plan.operations.map(\.destinationPath), environment: environment.environment)
+                        let destinationRoot = managedInjectionDirectory.standardizedFileURL.path
+                        let pathsSupported = prepared.plan.operations.allSatisfy { operation in
+                            let path = URL(fileURLWithPath: operation.destinationPath).standardizedFileURL
+                            return path.deletingLastPathComponent().path == destinationRoot &&
+                                path.lastPathComponent == URL(fileURLWithPath: path.lastPathComponent).lastPathComponent
+                        }
+                        let packagePayloadOnly = extraction.components.allSatisfy {
+                            $0.kind == .directory || $0.kind == .dynamicLibrary || $0.kind == .filterPlist
+                        } && !debEvidence.semanticFindings.contains(where: { $0.hasPrefix("maintainer-script:") })
+                        let admission = ManagedPackageAdmissionEvidence(
+                            pluginIdentityConfirmed: remotePackage.trust == .authenticated && source.matchesManagedFallback(debEvidence) && debEvidence.businessType == .plugin,
+                            payloadReadable: extraction.extractedByteCount > 0 && !extraction.components.isEmpty,
+                            componentManifestComplete: prepared.manifest.components.count == prepared.plan.operations.count &&
+                                prepared.manifest.components.allSatisfy { component in prepared.plan.operations.contains(where: { $0.destinationPath == component.destinationPath && $0.expectedSHA256 == component.sha256 }) },
+                            deploymentPathsSupported: pathsSupported,
+                            noDPKGFileOwnershipConflict: ownership.isClear,
+                            lifecycleAndRollbackSupported: prepared.plan.operations.count == prepared.manifest.components.count,
+                            packageLevelPluginOnlyConfirmed: packagePayloadOnly,
+                            diagnostics: ownership.diagnostics + preparation.diagnostics)
+                        let finalDecision = try await debRoutingService.decide(jobIdentifier: accepted.job.id.rawValue,
+                            evidence: debEvidence, environment: environment, conversionOutcome: conversionOutcome,
+                            managedAdmission: admission)
+                        if finalDecision.action == .managedPackageInstallCandidate {
+                            try await managedPackageWorkflow.markRepositoryManagedInstallPrepared(jobID: accepted.job.id)
+                            pendingManagedInstall = prepared; pendingManagedUpdate = nil; pendingManagedJobID = accepted.job.id
+                            pendingManagedOperation = .install
+                            managedInstallConfirmationMessage = "Repository-backed Managed Plugin · \(remotePackage.packageIdentifier)\nDebian Version：\(remotePackage.version)\nArchitecture：\(remotePackage.architecture)\nRepository：\(remotePackage.repositoryName) / \(remotePackage.component)\nPlist Provenance：\(prepared.plistProvenance == .native ? "Native" : "InjectManagerGenerated")\nDylib/Plist 组件：\(prepared.manifest.components.count)\nDPKG 文件归属检查：\(ownership.state.rawValue)\n\(preparation.diagnostics.joined(separator: "\n"))"
+                            showManagedInstallConfirmation = true
+                            importMessage = "远程插件 DEB 已通过 Managed 准入，等待用户确认 E6 部署。\n\(finalDecision.diagnostics.joined(separator: "\n"))"
+                        } else {
+                            await store.rejectJob(accepted.job.id, code: "REMOTE_MANAGED_DEB_ADMISSION_REJECTED")
+                            importMessage = "远程插件 DEB 未通过 Managed 安装准入。\n\(finalDecision.diagnostics.joined(separator: "\n"))\nDPKG 文件所有权：\(ownership.state.rawValue)\n\(ownership.diagnostics.joined(separator: "\n"))"
+                        }
+                    } else {
+                        await store.rejectJob(accepted.job.id, code: routeDecision?.action == .convertWholeDEBWithE2 ? "E2_CONVERSION_EXECUTOR_REQUIRED" : "REMOTE_PACKAGE_ACTION_NOT_EXECUTABLE")
+                        let routeNote = routeDecision?.action == .convertWholeDEBWithE2
+                            ? "该完整 DEB 需要先由 E2 执行转换；当前版本尚无可执行转换 Adapter，不能伪造 definitiveFailure，也不会提前转 Managed。"
+                            : "当前路由未授权 DPKG 或 Managed 安装；未执行系统写入。"
+                        importMessage = "E1 DEB 识别与 E7 环境评估完成。\n任务：\(accepted.job.id.rawValue)\n\(targetLine)\n\(completeSummary)\n\n安装路由决策：\n\(routeLines)\n\n\(routeNote)"
+                    }
+                    pendingTargetBundleID = nil
+                    return
+                }
+                if let managedPackageWorkflow, let managedInjectionDirectory,
+                   (analysis.businessType == .plugin || (analysis.businessType == .unknown && analysis.components.contains { $0.kind == .dynamicLibrary || $0.kind == .machO })) {
+                    let outcome = managedPackageToUpdate == nil
+                        ? try await managedPackageWorkflow.prepare(intake: accepted, analysis: analysis, injectionDirectory: managedInjectionDirectory)
+                        : try await managedPackageWorkflow.prepareForUpdate(intake: accepted, analysis: analysis, injectionDirectory: managedInjectionDirectory)
+                    if let prepared = outcome.preparedInstall {
+                        if let existingPackage = managedPackageToUpdate {
+                            guard operation == .update || operation == .reinstall, let managedPackageLifecycleWorkflow else {
+                                throw ManagedPackageLifecycleWorkflowError.updateJobUnavailable
+                            }
+                            let update = try await managedPackageLifecycleWorkflow.prepareUpdate(prepared, package: existingPackage, jobID: accepted.job.id)
+                            pendingManagedUpdate = update; pendingManagedInstall = nil; pendingManagedJobID = accepted.job.id
+                            managedInstallConfirmationMessage = "Managed Package\(operation == .reinstall ? " 重新安装" : " 更新") · Green Path\n原 Package：\(existingPackage.managedPackageIdentifier)\n原 Receipt：\(existingPackage.receiptIdentifier)\n新 Manifest：\(update.manifest.manifestIdentifier)\n组件数：\(update.manifest.components.count)\n\(prepared.diagnostics.joined(separator: "\n"))\n\n仅允许原 Receipt 覆盖、目标路径集合不变且所有文件 SHA-256 匹配的原子替换。"
+                        } else {
+                            pendingManagedInstall = prepared; pendingManagedUpdate = nil; pendingManagedJobID = accepted.job.id
+                            managedInstallConfirmationMessage = "Green Path · Plist 来源：\(prepared.plistProvenance == .native ? "原生/未标记" : "InjectManager 自身生成")\n\(prepared.manifest.managedPackageIdentifier)\n组件数：\(prepared.manifest.components.count)\n\(prepared.diagnostics.joined(separator: "\n"))"
+                        }
+                        showManagedInstallConfirmation = true
+                    } else if managedPackageToUpdate != nil {
+                        await store.rejectJob(accepted.job.id, code: "MANAGED_UPDATE_REQUIRES_GREEN_PATH")
+                        importMessage = "Managed Package 更新未通过当前 Green Path 准入。\n任务：\(accepted.job.id.rawValue)\n\(outcome.diagnostics.joined(separator: "\n"))\n未执行文件替换，原 Managed Package 保持不变。"
+                    } else if outcome.route == .nonGreenRequired {
+                        importMessage = "绿色通道未通过，已转入 Non-Green 业务决策等待。\n任务：\(accepted.job.id.rawValue)\n\(targetLine)\n复用 E1 已完成分析组件：\(analysis.components.count)\n\(outcome.diagnostics.joined(separator: "\n"))\n\n当前版本尚未接入完整 E3/E4 业务决策及 F5 Plist 生成/预览/提交，因此不会自动安装。"
+                    } else {
+                        importMessage = "输入未通过 Managed Package 准入。\n任务：\(accepted.job.id.rawValue)\n\(outcome.diagnostics.joined(separator: "\n"))\n未执行安装。"
+                    }
+                } else if managedPackageToUpdate != nil {
+                    await store.rejectJob(accepted.job.id, code: "MANAGED_UPDATE_INPUT_NOT_PLUGIN")
+                    importMessage = "Managed Package 更新输入未被识别为插件载荷。\n任务：\(accepted.job.id.rawValue)\n批次类型：\(analysis.businessType.rawValue)\n原 Managed Package 未修改。"
+                } else {
+                    importMessage = "E1 安装预检完成。\n任务：\(accepted.job.id.rawValue)\n\(targetLine)\n批次类型：\(analysis.businessType.rawValue) · 组件 \(analysis.components.count)\n\(completeSummary)\n未发现可用的已验证 Persona99 注入目录或当前不是纯插件输入；未执行安装。"
+                }
+            } else {
+                if managedPackageToUpdate != nil {
+                    await store.rejectJob(accepted.job.id, code: "MANAGED_UPDATE_ANALYSIS_UNAVAILABLE")
+                }
+                importMessage = "E1 已识别并安全暂存 \(accepted.manifest.files.count) 个文件。\n任务：\(accepted.job.id.rawValue)\n\(targetLine)\n输入分析服务未注入；尚未执行分析或安装。"
+            }
+        } catch {
+            if managedPackageToUpdate != nil, let acceptedJobID {
+                await store.rejectJob(acceptedJobID, code: "MANAGED_UPDATE_PREPARATION_FAILED")
+            }
+            importMessage = error.localizedDescription
+        }
+        pendingTargetBundleID = nil
+    }
+}
+
+private struct ApplicationsInventoryPage: View {
+    @ObservedObject var store: InventoryPresentationStore
+    let onImport: (String?) -> Void
+    @State private var query = ""
+    private var filteredApplications: [InventoryApplication] {
+        guard !query.isEmpty else { return store.visibleApplications }
+        return store.visibleApplications.filter { $0.displayName.localizedCaseInsensitiveContains(query) || $0.bundleIdentifier.localizedCaseInsensitiveContains(query) }
+    }
+    var body: some View {
+        List {
+            InventorySearchField(text: $query, prompt: "搜索应用")
+            Section {
+                HStack { Label("应用库存", systemImage: "app.badge"); Spacer(); Text("\(store.applications.count)").font(.title3.monospacedDigit()) }
+                Text(store.applicationStatus).font(.footnote).foregroundColor(.secondary)
+                Button { Task { await store.scanInventory() } } label: { Label(store.isScanningInventory ? "扫描中" : "扫描全部库存", systemImage: "arrow.clockwise") }.disabled(store.isScanningInventory)
+            }
+            if filteredApplications.isEmpty {
+                Text(query.isEmpty ? "尚无应用库存。请先执行统一库存扫描。" : "没有匹配的应用。") .foregroundColor(.secondary)
+            } else {
+                Section("已发现应用") {
+                    ForEach(filteredApplications) { app in
+                        NavigationLink {
+                            ApplicationInventoryDetail(app: app, store: store, onImport: { onImport(app.bundleIdentifier) })
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack { Text(app.displayName).font(.headline); Spacer(); if app.isSystemApplication { Text("系统").font(.caption2).foregroundColor(.secondary) } }
+                                Text(app.bundleIdentifier).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                HStack { Text(app.version ?? "版本未知"); Text("·"); if !store.plugins(for: app).isEmpty { Image(systemName: "puzzlepiece.extension").accessibilityLabel("已关联插件") }; Text("关联插件 \(store.plugins(for: app).count)"); Spacer(); Text(app.isVerified ? "已核验" : "待核验") }.font(.caption2).foregroundColor(.secondary)
+                            }.padding(.vertical, 3)
+                        }
+                    }
+                }
+            }
+        }.listStyle(.insetGrouped).navigationTitle("应用")
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { Task { await store.scanInventory() } } label: { Image(systemName: "arrow.clockwise") }.disabled(store.isScanningInventory) } }
+            .refreshable { await store.scanInventory() }
+    }
+}
+
+private struct ApplicationInventoryDetail: View {
+    let app: InventoryApplication
+    @ObservedObject var store: InventoryPresentationStore
+    let onImport: () -> Void
+    private var currentPlugins: [InventoryPlugin] { store.plugins(for: app) }
+    private var detailEvidence: [InventoryBinaryEvidencePresentation] { store.detailBinaryEvidence["app:\(app.bundleIdentifier.lowercased())"] ?? [] }
+    var body: some View {
+        List {
+            Section("应用信息") {
+                DetailRow(title: "名称", value: app.displayName)
+                DetailRow(title: "Bundle ID", value: app.bundleIdentifier)
+                DetailRow(title: "版本 / Build", value: "\(app.version ?? "未知") / \(app.buildVersion ?? "未知")")
+                DetailRow(title: "应用类型", value: app.isSystemApplication ? "系统应用" : "用户应用")
+                DetailRow(title: "Bundle 路径", value: app.bundlePath)
+            }
+            Section("二进制库存证据 · Binary Intelligence Core") {
+                DetailRow(title: "已分析 Mach-O 镜像", value: "\(detailEvidence.count)")
+                DetailRow(title: "Objective-C Section 证据", value: "\(detailEvidence.filter { $0.hasObjectiveCSectionEvidence }.count)")
+                ForEach(detailEvidence, id: \.relativePath) { evidence in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(evidence.relativePath).font(.caption).textSelection(.enabled)
+                        Text("\(evidence.architectures.joined(separator: ", ")) · \(evidence.sliceCount) Slice · \(evidence.dependencies.count) 依赖 · ObjC Section \(evidence.hasObjectiveCSectionEvidence ? "有" : "无")")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+                Text("此处为库存扫描阶段的 Mach-O 结构与 Objective-C Section 证据，不代表 E4 深度 APP 分析已完成。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            Section("注入入口") {
+                DetailRow(title: "主可执行文件", value: app.executableName ?? "Info.plist 未声明")
+                DetailRow(title: "可执行文件路径", value: app.executablePath ?? "文件不存在或未能核验")
+                Button { Task { await store.prepareInjectionAnalysis(app); onImport() } } label: { Label("注入插件 · 选择文件", systemImage: "doc.badge.plus") }
+                if let status = store.injectionAnalysisStatus { Text(status).font(.footnote).foregroundColor(.secondary) }
+                Text("所选 APP 的 Bundle ID 作为建议目标传给 E1；不会强制把完整 DEB 绑定到单一 APP。") .font(.footnote).foregroundColor(.secondary)
+            }
+            Section("应用级注入开关 · 按插件") {
+                if currentPlugins.isEmpty { Text("当前没有关联插件。添加插件关联后，可在此管理 APP × 插件开关。").font(.footnote).foregroundColor(.secondary) }
+                ForEach(currentPlugins) { plugin in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Toggle("允许此插件注入此应用", isOn: Binding(get: { store.appPreferenceEnabled(plugin, app: app) }, set: { value in Task { await store.setAppOverride(value, plugin: plugin, app: app) } }))
+                            .disabled(plugin.ownership == .unknown || store.isSavingConfiguration)
+                        HStack { Text(plugin.displayName).font(.caption); Spacer(); Text(store.appPolicySummary(plugin, app: app)).font(.caption2).foregroundColor(.secondary) }
+                        if store.hasAppOverride(plugin, app: app) {
+                            Button("恢复跟随插件全局开关") { Task { await store.setAppOverride(nil, plugin: plugin, app: app) } }.font(.caption)
+                        }
+                    }.padding(.vertical, 3)
+                }
+                Text("开关会触发 E5 Filter 配置准备，并通过共享 Persona99 执行核心部署；不会终止运行中的 APP。当前仅对文档证据充分的 Bundles-only Filter Schema 启用静态合成；目标设备上的实际 Loader 行为仍需真机验收。")
+                    .font(.footnote).foregroundColor(.secondary)
+                Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
+            }
+            Section("关联插件 · \(currentPlugins.count)") {
+                ForEach(currentPlugins) { plugin in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(plugin.displayName); Text(plugin.identifier).font(.caption).foregroundColor(.secondary)
+                        Text(plugin.associatedBundleIdentifiers.contains { $0.caseInsensitiveCompare(app.bundleIdentifier) == .orderedSame } ? "原生关联" : "扩展关联").font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+            }
+        }.navigationTitle("应用详情").navigationBarTitleDisplayMode(.inline)
+            .task { await store.loadApplicationDetail(app) }
+    }
+}
+
+private struct PackagePluginGroup: Identifiable {
+    let id: String
+    let title: String
+    let ownership: InventoryOwnership
+    let plugins: [InventoryPlugin]
+}
+
+private struct PluginsInventoryPage: View {
+    @ObservedObject var store: InventoryPresentationStore
+    let onManagedUpdate: (ManagedPackageRecord, InstallJobOperation) -> Void
+    @State private var selectedOwnership = 0
+    @State private var query = ""
+    private var groups: [PackagePluginGroup] {
+        let scoped: [InventoryPlugin]
+        switch selectedOwnership {
+        case 0: scoped = store.plugins.filter { $0.ownership == .packageManager }
+        case 1: scoped = store.plugins.filter { $0.ownership == .injectManager }
+        default: scoped = store.plugins.filter { $0.ownership == .unknown }
+        }
+        let grouped = Dictionary(grouping: scoped, by: \.packageGroupIdentifier)
+        return grouped.map { key, values in
+            let ordered = values.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+            let first = ordered[0]
+            let packageTitle: String
+            if let managedID = first.managedPackageIdentifier,
+               let managed = store.managedPackages.first(where: { $0.managedPackageIdentifier == managedID }) {
+                packageTitle = managed.displayName
+            } else if let packageID = first.packageIdentifier,
+                      let dpkg = store.dpkgPackages.first(where: {
+                          $0.packageIdentifier.caseInsensitiveCompare(packageID) == .orderedSame &&
+                          $0.packageDatabaseRoot.caseInsensitiveCompare(first.packageDatabaseRoot ?? "") == .orderedSame &&
+                          ($0.architecture == "all" || first.architecture == nil || $0.architecture.caseInsensitiveCompare(first.architecture ?? "") == .orderedSame)
+                      }) {
+                packageTitle = dpkg.displayName
+            } else {
+                packageTitle = first.displayName
+            }
+            return PackagePluginGroup(id: key,
+                title: packageTitle,
+                ownership: first.ownership,
+                plugins: ordered)
+        }.filter { group in
+            query.isEmpty || group.title.localizedCaseInsensitiveContains(query) || group.id.localizedCaseInsensitiveContains(query) || group.plugins.contains { $0.identifier.localizedCaseInsensitiveContains(query) }
+        }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    }
+    var body: some View {
+        List {
+            InventorySearchField(text: $query, prompt: "搜索插件")
+            Section {
+                HStack { Label("插件库存", systemImage: "puzzlepiece.extension"); Spacer(); Text("\(store.plugins.count)").font(.title3.monospacedDigit()) }
+                Text(store.pluginStatus).font(.footnote).foregroundColor(.secondary)
+                Button { Task { await store.scanInventory() } } label: { Label(store.isScanningInventory ? "扫描中" : "扫描全部库存", systemImage: "arrow.clockwise") }.disabled(store.isScanningInventory)
+                Picker("管理归属", selection: $selectedOwnership) {
+                    Text("DPKG · \(store.plugins.filter { $0.ownership == .packageManager }.count)").tag(0)
+                    Text("Managed · \(store.plugins.filter { $0.ownership == .injectManager }.count)").tag(1)
+                    Text("Unknown · \(store.plugins.filter { $0.ownership == .unknown }.count)").tag(2)
+                }.pickerStyle(.segmented)
+            }
+            if groups.isEmpty { Text("此归属分类下没有插件 Package。").foregroundColor(.secondary) }
+            else {
+                Section(selectedOwnership == 0 ? "DPKG Package" : selectedOwnership == 1 ? "Managed Package" : "Unknown Package · 不可管控") {
+                    ForEach(groups) { group in
+                        HStack(spacing: 12) {
+                            NavigationLink {
+                                PackagePluginGroupDetail(group: group, store: store, onManagedUpdate: onManagedUpdate)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack { Text(group.title).font(.headline); Spacer(); Text(ownershipTitle(group.ownership)).font(.caption2).foregroundColor(.secondary) }
+                                    Text(group.plugins.first?.managedPackageIdentifier ?? group.plugins.first?.packageIdentifier ?? group.id).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                    Text("\(group.plugins.count) 个插件 · \(group.plugins.reduce(0) { $0 + $1.components.count }) 个组件 · 关联 APP \(Set(group.plugins.flatMap { $0.associatedBundleIdentifiers + $0.extendedAssociatedBundleIdentifiers }).count)").font(.caption2).foregroundColor(.secondary)
+                                }.padding(.vertical, 3)
+                            }
+                            Toggle("Package 全局启用", isOn: Binding(
+                                get: { store.packageGlobalEnabled(group.plugins) },
+                                set: { value in Task { await store.setPackageGlobal(value, plugins: group.plugins) } }
+                            )).labelsHidden().disabled(group.ownership == .unknown || store.isSavingConfiguration)
+                        }
+                    }
+                }
+            }
+        }.listStyle(.insetGrouped).navigationTitle("插件")
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { Task { await store.scanInventory() } } label: { Image(systemName: "arrow.clockwise") }.disabled(store.isScanningInventory) } }
+            .refreshable { await store.scanInventory() }
+    }
+}
+
+private struct PackagePluginGroupDetail: View {
+    let group: PackagePluginGroup
+    @ObservedObject var store: InventoryPresentationStore
+    let onManagedUpdate: (ManagedPackageRecord, InstallJobOperation) -> Void
+    private var currentPlugins: [InventoryPlugin] {
+        store.plugins.filter { $0.packageGroupIdentifier == group.id }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+    var body: some View {
+        List {
+            Section("Package 信息") {
+                DetailRow(title: "Package", value: group.title)
+                DetailRow(title: "管理归属", value: ownershipTitle(group.ownership))
+                DetailRow(title: "包含插件", value: "\(currentPlugins.count)")
+                DetailRow(title: "组件总数", value: "\(currentPlugins.reduce(0) { $0 + $1.components.count })")
+            }
+            Section("插件") {
+                ForEach(currentPlugins) { plugin in
+                    NavigationLink {
+                        PluginInventoryDetail(plugin: plugin, managedPackage: store.managedPackage(for: plugin), store: store, onManagedUpdate: onManagedUpdate)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(plugin.displayName)
+                            Text(plugin.identifier).font(.caption).foregroundColor(.secondary)
+                            Text("\(plugin.components.count) 个组件 · 关联 APP \(store.applications(for: plugin).count) · BIC 镜像 \(store.inventoryBinaryEvidencePresentationByOwner["plugin:\(plugin.identifier.lowercased())"]?.count ?? store.detailBinaryEvidence["plugin:\(plugin.identifier.lowercased())"]?.count ?? 0)").font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+        }.navigationTitle("Package 详情").navigationBarTitleDisplayMode(.inline)
+            .task { await store.loadPackageDetail(currentPlugins) }
+    }
+}
+
+private struct PluginInventoryDetail: View {
+    let plugin: InventoryPlugin
+    let managedPackage: ManagedPackageRecord?
+    @ObservedObject var store: InventoryPresentationStore
+    let onManagedUpdate: (ManagedPackageRecord, InstallJobOperation) -> Void
+    @State private var componentsExpanded = false
+    @State private var showingPackageActionConfirmation = false
+    private var currentPlugin: InventoryPlugin { store.plugins.first(where: { $0.identifier == plugin.identifier }) ?? plugin }
+    private var currentApps: [InventoryApplication] { store.applications(for: currentPlugin) }
+    private var detailEvidence: [InventoryBinaryEvidencePresentation] { store.detailBinaryEvidence["plugin:\(currentPlugin.identifier.lowercased())"] ?? [] }
+    var body: some View {
+        List {
+            Section("软件包信息") {
+                DetailRow(title: "插件名称", value: currentPlugin.displayName)
+                DetailRow(title: "软件包 ID", value: currentPlugin.managedPackageIdentifier ?? currentPlugin.packageIdentifier ?? "归属待确认")
+                DetailRow(title: "版本 · 架构 · 作者", value: "\(currentPlugin.version ?? managedPackage?.version ?? "未知") · \(currentPlugin.architecture ?? managedPackage?.architecture ?? "未知") · \(currentPlugin.author ?? managedPackage?.author ?? "未知")")
+                DetailRow(title: "管理归属", value: ownershipTitle(currentPlugin.ownership))
+                if let managedPackage { DetailRow(title: "原始来源", value: managedPackage.originalFileName ?? "未记录"); DetailRow(title: "Receipt", value: managedPackage.receiptIdentifier) }
+            }
+            Section("二进制库存证据 · Binary Intelligence Core") {
+                DetailRow(title: "已分析 Mach-O 镜像", value: "\(detailEvidence.count)")
+                DetailRow(title: "Objective-C Section 证据", value: "\(detailEvidence.filter { $0.hasObjectiveCSectionEvidence }.count)")
+                ForEach(detailEvidence, id: \.relativePath) { evidence in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(evidence.relativePath).font(.caption).textSelection(.enabled)
+                        Text("\(evidence.architectures.joined(separator: ", ")) · \(evidence.sliceCount) Slice · \(evidence.dependencies.count) 依赖 · ObjC Section \(evidence.hasObjectiveCSectionEvidence ? "有" : "无")")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+                Text("此处为库存扫描阶段的基础证据，不代表 E3 插件切片深度分析已完成。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            Section {
+                DisclosureGroup(isExpanded: $componentsExpanded) {
+                    ForEach(currentPlugin.components) { component in
+                        VStack(alignment: .leading, spacing: 3) { HStack { Text(component.name); Spacer(); Text(component.kind).font(.caption).foregroundColor(.secondary) }; Text(component.path).font(.caption2).foregroundColor(.secondary).textSelection(.enabled) }.padding(.vertical, 2)
+                    }
+                } label: { Text("组件信息 · \(currentPlugin.components.count)") }
+            }
+            Section("注入策略 · Package + APP 双层开关") {
+                let packagePlugins = store.packagePlugins(for: currentPlugin)
+                Toggle("Package 全局启用", isOn: Binding(
+                    get: { store.packageGlobalEnabled(packagePlugins) },
+                    set: { value in Task { await store.setPackageGlobal(value, plugins: packagePlugins) } }
+                ))
+                .disabled(currentPlugin.ownership == .unknown || store.isSavingConfiguration || packagePlugins.isEmpty)
+                Text("此开关作用于所属 Package 的全部 Plugin，不是单个 Plugin 开关。关闭后 APP 级开启也不能绕过 Package 总闸。")
+                    .font(.footnote).foregroundColor(.secondary)
+                NavigationLink {
+                    PluginAssociationManagementView(plugin: currentPlugin, applications: store.applications, store: store)
+                } label: {
+                    Label("添加 / 管理扩展关联", systemImage: "app.badge.plus")
+                }.disabled(currentPlugin.ownership == .unknown)
+                if currentApps.isEmpty { Text("没有已登记的 APP 关联。").foregroundColor(.secondary) }
+                ForEach(currentApps) { app in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("允许注入 · \(app.displayName)", isOn: Binding(
+                            get: { store.appPreferenceEnabled(currentPlugin, app: app) },
+                            set: { value in Task { await store.setAppOverride(value, plugin: currentPlugin, app: app) } }
+                        )).disabled(currentPlugin.ownership == .unknown || store.isSavingConfiguration)
+                        HStack {
+                            Text(app.bundleIdentifier).font(.caption2).foregroundColor(.secondary)
+                            Spacer()
+                            Text(store.appPolicySummary(currentPlugin, app: app))
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                        if store.hasAppOverride(currentPlugin, app: app) {
+                            Button("恢复跟随 Package 全局开关") {
+                                Task { await store.setAppOverride(nil, plugin: currentPlugin, app: app) }
+                            }.font(.caption)
+                        }
+                    }.padding(.vertical, 3)
+                }
+                Text("原生关联只读；扩展关联由用户管理。两个页面入口共用 E8 数据。开关变更只更新静态 Filter 配置，不搬动 Dylib、不使用运行时拦截；完全退出目标 APP 后重新启动生效。")
+                    .font(.footnote).foregroundColor(.secondary)
+                Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
+            }
+            Section("Package 操作") {
+                if currentPlugin.ownership == .injectManager, let managedPackage, managedPackage.state == .installed {
+                    Button("更新 Managed Package") { onManagedUpdate(managedPackage, .update) }
+                    Button("重新安装 Managed Package") { onManagedUpdate(managedPackage, .reinstall) }
+                }
+                Button("卸载软件包", role: .destructive) { showingPackageActionConfirmation = true }
+                    .disabled(currentPlugin.ownership == .unknown || (currentPlugin.ownership == .injectManager && managedPackage?.state != .installed) || (currentPlugin.ownership == .packageManager && !store.dpkgPackages.contains(where: { $0.packageIdentifier.caseInsensitiveCompare(currentPlugin.packageIdentifier ?? "") == .orderedSame && $0.currentState == .installed && !$0.essential })))
+                if let status = store.packageActionStatus { Text(status).font(.footnote).foregroundColor(.secondary) }
+                Text("Package 全局开关与 APP × Plugin 应用级开关分别在插件列表和应用页面管理；变更会触发 E5 Filter 合成，并通过共享 Persona99 执行核心部署；不终止运行中的 APP，配置部署成功后目标 APP 下次启动生效。若框架不在受支持范围、Filter 含混合谓词或 Persona99 部署不可用，管理意图与实际部署状态会明确分开，不会假称已生效。Unknown 插件不可管控。") .font(.footnote).foregroundColor(.secondary)
+                Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
+            }
+        }.navigationTitle("插件详情").navigationBarTitleDisplayMode(.inline)
+            .task { await store.loadPluginDetail(currentPlugin) }
+            .confirmationDialog("确认卸载 \(currentPlugin.displayName)？", isPresented: $showingPackageActionConfirmation, titleVisibility: .visible) {
+                Button("确认卸载", role: .destructive) { Task { await store.uninstall(currentPlugin) } }
+                Button("取消", role: .cancel) {}
+            } message: { Text(currentPlugin.ownership == .injectManager ? "将依据持久化 E6 Receipt 恢复/移除 InjectManager 管理的组件，成功后才删除 E8 Managed 归属。" : "将通过 E6 DPKG 执行器卸载；InjectManager 不会直接删除 DPKG 所有的文件。") }
+    }
+}
+
+/// Secondary management page: native relations are immutable; the user submits the complete extension set.
+private struct PluginAssociationManagementView: View {
+    let plugin: InventoryPlugin
+    let applications: [InventoryApplication]
+    @ObservedObject var store: InventoryPresentationStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<String> = []
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    private var nativeIDs: Set<String> { Set(plugin.associatedBundleIdentifiers.map { $0.lowercased() }) }
+    private var candidates: [InventoryApplication] { applications.filter { !nativeIDs.contains($0.bundleIdentifier.lowercased()) }.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending } }
+    var body: some View {
+        List {
+            Section("原生关联 · 不可修改") {
+                if plugin.associatedBundleIdentifiers.isEmpty { Text("没有原生关联。").foregroundColor(.secondary) }
+                ForEach(plugin.associatedBundleIdentifiers, id: \.self) { id in
+                    HStack { Image(systemName: "lock.fill").foregroundColor(.secondary); VStack(alignment: .leading, spacing: 3) { Text(applications.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame })?.displayName ?? "未扫描到的 APP"); Text(id).font(.caption).foregroundColor(.secondary) } }
+                }
+            }
+            Section("扩展关联 · 可管理") {
+                ForEach(candidates) { app in
+                    Button { let key = app.bundleIdentifier.lowercased(); if selected.contains(key) { selected.remove(key) } else { selected.insert(key) } } label: {
+                        HStack { Image(systemName: selected.contains(app.bundleIdentifier.lowercased()) ? "checkmark.square.fill" : "square").foregroundColor(.accentColor); VStack(alignment: .leading, spacing: 3) { Text(app.displayName).foregroundColor(.primary); Text(app.bundleIdentifier).font(.caption).foregroundColor(.secondary) }; Spacer() }
+                    }.buttonStyle(.plain)
+                }
+                ForEach(plugin.extendedAssociatedBundleIdentifiers.filter { id in !applications.contains(where: { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame }) }, id: \.self) { id in
+                    Button { let key = id.lowercased(); if selected.contains(key) { selected.remove(key) } else { selected.insert(key) } } label: {
+                        HStack { Image(systemName: selected.contains(id.lowercased()) ? "checkmark.square.fill" : "square").foregroundColor(.accentColor); VStack(alignment: .leading, spacing: 3) { Text("暂未扫描到的 APP").foregroundColor(.primary); Text(id).font(.caption).foregroundColor(.secondary) }; Spacer() }
+                    }.buttonStyle(.plain)
+                }
+            }
+            Section {
+                Text("已选择 \(selected.count) 个扩展关联 APP").font(.subheadline)
+                if let errorMessage { Text(errorMessage).font(.footnote).foregroundColor(.red) }
+                HStack { Button("取消") { dismiss() }.frame(maxWidth: .infinity); Button(isSaving ? "提交中…" : "提交") {
+                    isSaving = true
+                    Task { do { try await store.replaceExtended(selected, plugin: plugin); dismiss() } catch { errorMessage = error.localizedDescription }; isSaving = false }
+                }.frame(maxWidth: .infinity).disabled(isSaving) }
+            }
+        }
+        .navigationTitle("管理关联 APP").navigationBarTitleDisplayMode(.inline)
+        .onAppear { selected = Set(plugin.extendedAssociatedBundleIdentifiers.map { $0.lowercased() }) }
+    }
+}
+
+private struct SourcesInventoryPage: View {
+    @ObservedObject var store: InventoryPresentationStore
+    let catalog: (any RepositoryCatalogRepository)?
+    let refreshService: RepositoryIndexRefreshService?
+    let e9CatalogPublisher: E9RepositoryCatalogPublisher?
+    let e9ManagedIdentityReader: E9ManagedPackageIdentityReader?
+    let onCatalogMutation: () async -> Void
+    let downloader: RepositoryPackageDownloadService?
+    let downloadDirectory: URL?
+    let managedUpdateWorkflow: ManagedRepositoryUpdateWorkflow?
+    let onInstall: (URL, RepositoryPackageRecord, InstallJobOperation) -> Void
+    let onUninstall: (InventoryDPKGPackage) -> Void
+    @State private var repositories: [RepositoryRecord] = []
+    @State private var packages: [RepositoryPackageRecord] = []
+    @State private var query = ""
+    @State private var searchScope: RepositorySearchScope = .all
+    @AppStorage("E9.RepositorySearchHistory.v1") private var searchHistoryJSON = "[]"
+    @State private var showingEditor = false
+    @State private var editingRepository: RepositoryRecord?
+    @State private var showingDeleteConfirmation = false
+    @State private var repositoryPendingDelete: RepositoryRecord?
+    @State private var status: String?
+    @State private var isRefreshingAll = false
+
+    private let browsing = RepositoryBrowsingService()
+    private var searchResults: [RepositoryPackageRecord] {
+        browsing.search(query: query, repositories: repositories, packages: packages, scope: searchScope)
+    }
+    private var searchHistory: [String] {
+        (try? JSONDecoder().decode([String].self, from: Data(searchHistoryJSON.utf8))) ?? []
+    }
+    private func rememberSearch() {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        var values = searchHistory.filter { $0.localizedCaseInsensitiveCompare(term) != .orderedSame }
+        values.insert(term, at: 0)
+        searchHistoryJSON = String(data: (try? JSONEncoder().encode(Array(values.prefix(10)))) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+    }
+
+    var body: some View {
+        List {
+            InventorySearchField(text: $query, prompt: "搜索软件包、Package ID 或软件源")
+                .onSubmit(rememberSearch)
+            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Section("搜索范围") {
+                    Picker("搜索范围", selection: $searchScope) {
+                        ForEach(RepositorySearchScope.allCases) { scope in Text(scope.rawValue).tag(scope) }
+                    }.pickerStyle(.segmented)
+                }
+                if !searchHistory.isEmpty {
+                    Section("最近搜索") {
+                        ForEach(searchHistory, id: \.self) { term in
+                            Button { query = term } label: { Label(term, systemImage: "clock.arrow.circlepath").foregroundColor(.primary) }
+                        }
+                        Button("清除搜索历史", role: .destructive) { searchHistoryJSON = "[]" }
+                    }
+                }
+            }
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Section {
+                    Picker("搜索范围", selection: $searchScope) {
+                        ForEach(RepositorySearchScope.allCases) { scope in Text(scope.rawValue).tag(scope) }
+                    }.pickerStyle(.segmented)
+                }
+                Section("远端搜索结果 · \(searchResults.count)") {
+                    if searchResults.isEmpty { Text("远端软件源中没有匹配的 Package。") }
+                    ForEach(searchResults) { package in
+                        NavigationLink { RepositoryPackageDetailPage(package: package, dpkgPackages: store.dpkgPackages, managedPackages: store.managedPackages,
+                            e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
+                            downloader: downloader, downloadDirectory: downloadDirectory, managedUpdateWorkflow: managedUpdateWorkflow,
+                            onInstall: onInstall, onUninstall: onUninstall) } label: {
+                            RepositoryPackageRow(package: package)
+                        }
+                    }
+                }
+            }
+            Section {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("软件源").font(.headline)
+                        Text("管理 APT 来源，浏览和搜索远端软件包（不代表本机已安装）").font(.caption).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button { editingRepository = nil; showingEditor = true } label: { Image(systemName: "plus.circle.fill").font(.title2) }
+                        .accessibilityLabel("添加软件源")
+                }
+                HStack {
+                    Button { Task { await refreshAll() } } label: { Label(isRefreshingAll ? "刷新中…" : "刷新全部", systemImage: "arrow.clockwise") }
+                        .disabled(isRefreshingAll || refreshService == nil)
+                    Spacer()
+                    Text("\(repositories.count) 个来源 · \(packages.count) 个软件包").font(.caption).foregroundColor(.secondary)
+                }
+            }
+            if repositories.isEmpty {
+                Text("尚未添加软件源。添加 APT 软件源后，可浏览其分类与 DEB 软件包。")
+                    .font(.footnote).foregroundColor(.secondary)
+            } else {
+                Section("软件源列表") {
+                    ForEach(repositories) { repository in
+                        NavigationLink {
+                            RepositoryCategoriesPage(repository: repository, packages: packages, catalog: catalog,
+                                refreshService: refreshService, downloader: downloader, downloadDirectory: downloadDirectory,
+                                onCatalogMutation: onCatalogMutation,
+                                detailBuilder: { package in RepositoryPackageDetailPage(package: package,
+                                    dpkgPackages: store.dpkgPackages, managedPackages: store.managedPackages,
+                                    e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
+                                    downloader: downloader, downloadDirectory: downloadDirectory,
+                                    managedUpdateWorkflow: managedUpdateWorkflow,
+                                    onInstall: onInstall, onUninstall: onUninstall) },
+                                onRefresh: { await refresh(repository) })
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(repository.name).font(.headline)
+                                    Spacer()
+                                    Circle().fill(repository.isEnabled ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                                }
+                                Text(repository.baseURL).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                                Text(repository.distribution.isEmpty ? "Flat APT" : "Suite: \(repository.distribution) · \(repository.components.joined(separator: ", "))")
+                                    .font(.caption2).foregroundColor(.secondary)
+                                Text("\(repository.refreshState) · \(packages.filter { $0.repositoryID == repository.id }.count) 个远端 Package")
+                                    .font(.caption2).foregroundColor(repository.refreshState == "failed" ? .red : .secondary)
+                            }.padding(.vertical, 3)
+                        }
+                        .contextMenu {
+                            Button(repository.isEnabled ? "停用" : "启用") { Task { await setEnabled(repository, !repository.isEnabled) } }
+                            Button("编辑") { editingRepository = repository; showingEditor = true }
+                            Button("刷新索引") { Task { await refresh(repository) } }.disabled(!repository.isEnabled || refreshService == nil)
+                            Button("删除", role: .destructive) { repositoryPendingDelete = repository; showingDeleteConfirmation = true }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) { repositoryPendingDelete = repository; showingDeleteConfirmation = true } label: { Label("删除", systemImage: "trash") }
+                            Button { Task { await setEnabled(repository, !repository.isEnabled) } } label: { Label(repository.isEnabled ? "停用" : "启用", systemImage: "power") }.tint(.orange)
+                        }
+                    }
+                }
+            }
+            if let status { Section("状态") { Text(status).font(.footnote) } }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("软件源")
+        .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { editingRepository = nil; showingEditor = true } label: { Image(systemName: "plus") } } }
+        .onAppear { Task { await load() } }
+        .sheet(isPresented: $showingEditor) {
+            RepositoryEditorSheet(repository: editingRepository) { saved in Task { await save(saved) } }
+        }
+        .alert("删除软件源？", isPresented: $showingDeleteConfirmation) {
+            Button("删除", role: .destructive) { if let item = repositoryPendingDelete { Task { await remove(item) } } }
+            Button("取消", role: .cancel) { repositoryPendingDelete = nil }
+        } message: { Text("删除只会移除该软件源及其远端索引，不会删除本机已安装软件或插件库存。") }
+    }
+
+    private func load() async {
+        guard let catalog else { status = "E9 软件源数据库未注入。"; return }
+        do {
+            repositories = try await catalog.repositories()
+            var all: [RepositoryPackageRecord] = []
+            for repository in repositories { all += try await catalog.packages(repositoryID: repository.id) }
+            packages = all
+            status = nil
+        } catch { status = error.localizedDescription }
+    }
+    private func save(_ repository: RepositoryRecord) async {
+        guard let catalog else { return }
+        do {
+            if let previous = try await catalog.repositories().first(where: { $0.id == repository.id }),
+               previous.baseURL != repository.baseURL || previous.distribution != repository.distribution ||
+               previous.components != repository.components || previous.trustedKeyringPath != repository.trustedKeyringPath || previous.trustedKeyFingerprint != repository.trustedKeyFingerprint {
+                var reset = repository; reset.lastRefresh = nil; reset.refreshState = "never"; reset.lastError = nil
+                reset.keyringSHA256 = nil; reset.verifiedReleaseSHA256 = nil; reset.verifiedIndexPath = nil; reset.verifiedReleaseFields = nil; reset.verifiedSignerFingerprint = nil
+                try await catalog.invalidateTrust(repository: reset)
+                try await catalog.upsert(reset)
+            } else { try await catalog.upsert(repository) }
+            await onCatalogMutation()
+            await load()
+        } catch { status = error.localizedDescription }
+    }
+    private func setEnabled(_ repository: RepositoryRecord, _ enabled: Bool) async {
+        guard let catalog else { return }; var updated = repository; updated.isEnabled = enabled
+        do { try await catalog.upsert(updated); await onCatalogMutation(); await load() } catch { status = error.localizedDescription }
+    }
+    private func remove(_ repository: RepositoryRecord) async {
+        guard let catalog else { return }
+        do { try await catalog.remove(identifier: repository.id); await onCatalogMutation(); repositoryPendingDelete = nil; await load() }
+        catch { status = error.localizedDescription }
+    }
+    private func refresh(_ repository: RepositoryRecord) async {
+        guard let catalog, let refreshService else { status = "签名验证服务未配置。"; return }
+        var generation: Int64?
+        do {
+            guard let currentRepository = try await catalog.repositories().first(where: { $0.id == repository.id }) else {
+                status = "软件源已不存在。"; return
+            }
+            let token = try await catalog.beginRefresh(repositoryID: currentRepository.id)
+            generation = token
+            let result = try await refreshService.refresh(currentRepository)
+            var updated = currentRepository; updated.lastRefresh = result.refreshedAt; updated.refreshState = "verified"; updated.lastError = nil
+            updated.keyringSHA256 = result.keyringSHA256; updated.verifiedReleaseSHA256 = result.releaseSHA256
+            updated.verifiedIndexPath = result.indexPath; updated.verifiedReleaseFields = result.release.fields; updated.verifiedSignerFingerprint = result.signerFingerprint
+            try await catalog.commitVerifiedRefresh(repository: updated, records: result.packages, expectedGeneration: token)
+            await onCatalogMutation()
+            await load()
+            status = "已验证并保存 \(result.packages.count) 个远端 DEB 软件包；尚未安装。"
+        } catch {
+            let currentRepository = (try? await catalog.repositories().first(where: { $0.id == repository.id })) ?? repository
+            if let path = currentRepository.trustedKeyringPath,
+               let currentDigest = try? SHA256Digest.fileHex(at: URL(fileURLWithPath: path)).digest,
+               let storedDigest = currentRepository.keyringSHA256, currentDigest != storedDigest {
+                var reset = currentRepository; reset.keyringSHA256 = currentDigest; reset.lastRefresh = nil
+                reset.refreshState = "never"; reset.lastError = nil; reset.verifiedReleaseSHA256 = nil; reset.verifiedIndexPath = nil
+                do {
+                    try await catalog.invalidateTrust(repository: reset)
+                    try await catalog.upsert(reset)
+                    await onCatalogMutation()
+                    status = "检测到信任密钥内容变化，已清除旧索引并要求重新验证。"
+                } catch {
+                    status = "检测到信任密钥变化，但旧索引清理未能提交：\(error.localizedDescription)"
+                }
+            } else if let generation {
+                try? await catalog.markRefreshFailed(repositoryID: repository.id, expectedGeneration: generation, message: error.localizedDescription)
+                status = error.localizedDescription
+            } else { status = error.localizedDescription }
+            await load()
+        }
+    }
+    private func refreshAll() async {
+        isRefreshingAll = true; defer { isRefreshingAll = false }
+        for repository in repositories where repository.isEnabled { await refresh(repository) }
+    }
+}
+
+private struct RepositoryCategoriesPage: View {
+    let repository: RepositoryRecord
+    let packages: [RepositoryPackageRecord]
+    let catalog: (any RepositoryCatalogRepository)?
+    let refreshService: RepositoryIndexRefreshService?
+    let onCatalogMutation: () async -> Void
+    let downloader: RepositoryPackageDownloadService?
+    let downloadDirectory: URL?
+    let detailBuilder: (RepositoryPackageRecord) -> RepositoryPackageDetailPage
+    let onRefresh: () async -> Void
+    @State private var catalogPackages: [RepositoryPackageRecord] = []
+    @State private var didLoadCatalogPackages = false
+    @State private var showingKeyImporter = false
+    @State private var status: String?
+    private let browsing = RepositoryBrowsingService()
+    private var sourcePackages: [RepositoryPackageRecord] { didLoadCatalogPackages ? catalogPackages : packages.filter { $0.repositoryID == repository.id } }
+    private var categories: [RepositoryCategory] { browsing.categories(repositoryID: repository.id, packages: sourcePackages) }
+
+    var body: some View {
+        List {
+            Section("来源信息") {
+                DetailRow(title: "软件源", value: repository.name)
+                DetailRow(title: "地址", value: repository.baseURL)
+                DetailRow(title: "Distribution", value: repository.distribution.isEmpty ? "Flat" : repository.distribution)
+                DetailRow(title: "Components", value: repository.components.joined(separator: ", "))
+                DetailRow(title: "索引状态", value: repository.refreshState == "failed" && repository.lastRefresh != nil ? "本次刷新失败 · 保留上次已验证索引" : repository.refreshState)
+                DetailRow(title: "上次成功验证", value: repository.lastRefresh.map { DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .short) } ?? "从未验证")
+                if let fields = repository.verifiedReleaseFields {
+                    if let value = fields["origin"] { DetailRow(title: "Release Origin", value: value) }
+                    if let value = fields["label"] { DetailRow(title: "Release Label", value: value) }
+                    if let value = fields["suite"] ?? fields["codename"] { DetailRow(title: "Suite / Codename", value: value) }
+                    if let value = fields["date"] { DetailRow(title: "Release Date", value: value) }
+                    if let value = fields["valid-until"] { DetailRow(title: "Valid-Until", value: value) }
+                    if let value = fields["architectures"] { DetailRow(title: "Architectures", value: value) }
+                    if let value = fields["components"] { DetailRow(title: "Components", value: value) }
+                }
+                if let fingerprint = repository.trustedKeyFingerprint { DetailRow(title: "固定签名者指纹", value: fingerprint) }
+                if let fingerprint = repository.verifiedSignerFingerprint { DetailRow(title: "最近验证签名者", value: fingerprint) }
+                Button { showingKeyImporter = true } label: { Label("导入信任密钥", systemImage: "key.fill") }
+                Button { Task { await onRefresh(); await load() } } label: { Label("刷新并验证索引", systemImage: "arrow.clockwise") }
+                    .disabled(!repository.isEnabled || refreshService == nil)
+                if let status { Text(status).font(.footnote).foregroundColor(.secondary) }
+            }
+            Section("分类") {
+                if categories.isEmpty { Text("暂无已验证的软件包分类。请导入该软件源的信任密钥并刷新索引。") }
+                ForEach(categories) { category in
+                    NavigationLink {
+                        RepositoryPackageListPage(repository: repository, category: category.section, packages: sourcePackages,
+                            detailBuilder: detailBuilder, downloader: downloader, downloadDirectory: downloadDirectory)
+                    } label: {
+                        HStack { Image(systemName: "folder").foregroundColor(.accentColor); Text(category.section); Spacer(); Text("\(category.packageCount)").foregroundColor(.secondary) }
+                    }
+                }
+            }
+        }
+        .navigationTitle(repository.name).navigationBarTitleDisplayMode(.inline)
+        .fileImporter(isPresented: $showingKeyImporter, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+            do {
+                guard let url = try result.get().first else { return }
+                let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                    .appendingPathComponent("InjectManager/RepositoryKeyrings", isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let staged = root.appendingPathComponent(".\(repository.id.uuidString).\(UUID().uuidString).staged")
+                let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
+                try FileManager.default.copyItem(at: url, to: staged)
+                let stagedAttributes = try FileManager.default.attributesOfItem(atPath: staged.path)
+                guard (stagedAttributes[.size] as? NSNumber)?.intValue ?? 0 > 0 else {
+                    try? FileManager.default.removeItem(at: staged)
+                    throw RepositoryRefreshError.invalidKeyring
+                }
+                let stagedDigest = try SHA256Digest.fileHex(at: staged).digest
+                let destination = root.appendingPathComponent("\(repository.id.uuidString)-\(stagedDigest).gpg")
+                // Keyrings are immutable/content-addressed. Never replace the live trust file
+                // before the database transaction invalidates the old verified snapshot.
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: staged)
+                } else { try FileManager.default.moveItem(at: staged, to: destination) }
+                let previousKeyringPath = repository.trustedKeyringPath
+                Task {
+                    guard let catalog else { try? FileManager.default.removeItem(at: destination); return }
+                    var updated = repository; updated.trustedKeyringPath = destination.path; updated.trustedKeyFingerprint = nil
+                    do {
+                        updated.keyringSHA256 = stagedDigest
+                        updated.lastRefresh = nil; updated.refreshState = "never"; updated.lastError = nil
+                        updated.verifiedReleaseSHA256 = nil; updated.verifiedIndexPath = nil; updated.verifiedReleaseFields = nil; updated.verifiedSignerFingerprint = nil
+                        try await catalog.invalidateTrust(repository: updated)
+                        await onCatalogMutation()
+                        if let previousKeyringPath, previousKeyringPath != destination.path {
+                            let previousURL = URL(fileURLWithPath: previousKeyringPath).standardizedFileURL
+                            if previousURL.deletingLastPathComponent() == root.standardizedFileURL,
+                               previousURL.lastPathComponent.hasPrefix(repository.id.uuidString) {
+                                try? FileManager.default.removeItem(at: previousURL)
+                            }
+                        }
+                        status = "已导入独立信任密钥；旧索引已失效。请编辑软件源并填写该仓库公布的完整签名者指纹后再刷新。"
+                    }
+                    catch {
+                        if previousKeyringPath != destination.path { try? FileManager.default.removeItem(at: destination) }
+                        status = error.localizedDescription
+                    }
+                }
+            } catch { status = error.localizedDescription }
+        }
+        .task { await load() }
+    }
+    private func load() async {
+        guard let catalog else { return }
+        do { catalogPackages = try await catalog.packages(repositoryID: repository.id); didLoadCatalogPackages = true }
+        catch { status = error.localizedDescription }
+    }
+}
+
+private struct RepositoryPackageListPage: View {
+    let repository: RepositoryRecord
+    let category: String
+    let packages: [RepositoryPackageRecord]
+    let detailBuilder: (RepositoryPackageRecord) -> RepositoryPackageDetailPage
+    let downloader: RepositoryPackageDownloadService?
+    let downloadDirectory: URL?
+    @State private var query = ""
+    private var filtered: [RepositoryPackageRecord] {
+        RepositoryBrowsingService().packages(repositoryID: repository.id, section: category, packages: packages, query: query)
+    }
+    var body: some View {
+        List {
+            InventorySearchField(text: $query, prompt: "搜索当前分类")
+            if filtered.isEmpty { Text("当前分类没有匹配的软件包。") }
+            ForEach(filtered) { package in
+                NavigationLink { detailBuilder(package) } label: {
+                    RepositoryPackageRow(package: package)
+                }
+            }
+        }.listStyle(.insetGrouped).navigationTitle(category).navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// A remote-catalog row. It intentionally has no Local Inventory dependency;
+/// local state is resolved only after the user opens the remote package detail.
+private struct RepositoryPackageRow: View {
+    let package: RepositoryPackageRecord
+    var body: some View {
+        HStack(spacing: 11) {
+            if let icon = package.icon, let iconURL = URL(string: icon), iconURL.scheme == "https" {
+                AsyncImage(url: iconURL) { image in image.resizable().scaledToFit() } placeholder: {
+                    Image(systemName: "shippingbox").font(.title2).foregroundColor(.secondary)
+                }.frame(width: 38, height: 38).clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                Image(systemName: "shippingbox").font(.title2).foregroundColor(.secondary).frame(width: 38, height: 38)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(package.name ?? package.packageIdentifier).font(.headline)
+                Text(package.packageIdentifier).font(.caption).foregroundColor(.secondary)
+                Text("\(package.version) · \(package.architecture)").font(.caption2).foregroundColor(.secondary)
+                Text(package.repositoryName).font(.caption2).foregroundColor(.accentColor)
+                if let description = package.description?.components(separatedBy: "\n").first, !description.isEmpty {
+                    Text(description).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                }
+            }
+        }.padding(.vertical, 3)
+    }
+}
+
+private struct RepositoryPackageDetailPage: View {
+    let package: RepositoryPackageRecord
+    let dpkgPackages: [InventoryDPKGPackage]
+    let managedPackages: [ManagedPackageRecord]
+    let e9CatalogPublisher: E9RepositoryCatalogPublisher?
+    let e9ManagedIdentityReader: E9ManagedPackageIdentityReader?
+    private var localAssociation: RepositoryLocalPackageAssociation? { persistedAssociation }
+    private var hasManagedAssociation: Bool { guard let localAssociation else { return true }; return !localAssociation.managedPackageIdentifiers.isEmpty || localAssociation.matchedPlugins.contains { $0.ownership == .injectManager } }
+    private var matchedDPKGPackage: InventoryDPKGPackage? { dpkgPackages.first(where: { $0.packageIdentifier.caseInsensitiveCompare(package.packageIdentifier) == .orderedSame && $0.currentState == .installed && ($0.architecture == "all" || package.architecture == "all" || $0.architecture.caseInsensitiveCompare(package.architecture) == .orderedSame) }) }
+    let downloader: RepositoryPackageDownloadService?
+    let downloadDirectory: URL?
+    let managedUpdateWorkflow: ManagedRepositoryUpdateWorkflow?
+    let onInstall: (URL, RepositoryPackageRecord, InstallJobOperation) -> Void
+    let onUninstall: (InventoryDPKGPackage) -> Void
+    @State private var associationPublishStatus: String?
+    @State private var persistedAssociation: RepositoryLocalPackageAssociation?
+    @State private var isDownloading = false
+    @State private var downloadedURL: URL?
+    @State private var status: String?
+    @State private var pendingAction: InstallJobOperation = .install
+    @State private var showingActionConfirmation = false
+    @State private var showingUninstallConfirmation = false
+    @State private var showingManagedUpdateConfirmation = false
+    @State private var isUpdatingManaged = false
+
+    private var matchedManagedPackage: ManagedPackageRecord? {
+        guard let localAssociation, localAssociation.managedPackageIdentifiers.count == 1,
+              let id = localAssociation.managedPackageIdentifiers.first else { return nil }
+        return managedPackages.first { $0.managedPackageIdentifier == id }
+    }
+    private var managedUpdateAvailable: Bool {
+        if case .updateAvailable(owner: .managedPackage, _, _) = localAssociation?.status { return true }
+        return false
+    }
+
+    var body: some View {
+        List {
+            Section("软件包") {
+                if let icon = package.icon, let iconURL = URL(string: icon), iconURL.scheme == "https" {
+                    AsyncImage(url: iconURL) { image in image.resizable().scaledToFit() } placeholder: { Image(systemName: "shippingbox.fill").font(.largeTitle).foregroundColor(.secondary) }
+                        .frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                DetailRow(title: "名称", value: package.name ?? package.packageIdentifier)
+                DetailRow(title: "Package ID", value: package.packageIdentifier)
+                DetailRow(title: "版本", value: package.version)
+                DetailRow(title: "架构", value: package.architecture)
+                DetailRow(title: "Component", value: package.component.isEmpty ? "Flat Repository" : package.component)
+                DetailRow(title: "来源", value: package.repositoryName)
+                DetailRow(title: "Section", value: package.section ?? "未分类")
+                DetailRow(title: "远端身份", value: "\(package.repositoryID.uuidString) · \(package.sourceURL.host ?? "unknown")")
+                DetailRow(title: "作者", value: package.author ?? "未知")
+                DetailRow(title: "维护者", value: package.maintainer ?? "未知")
+                DetailRow(title: "下载大小", value: ByteCountFormatter.string(fromByteCount: package.size, countStyle: .file))
+                if let installedSize = package.installedSize { DetailRow(title: "安装后大小", value: ByteCountFormatter.string(fromByteCount: installedSize * 1024, countStyle: .file)) }
+                DetailRow(title: "SHA-256", value: package.sha256)
+                DetailRow(title: "Filename", value: package.filename)
+                DetailRow(title: "Package Relationships", value: package.depends ?? "无")
+                DetailRow(title: "Homepage", value: package.homepage ?? "无")
+            }
+            Section("本机安装状态") {
+                if let localAssociation {
+                    DetailRow(title: "状态", value: localAssociation.status.title)
+                    DetailRow(title: "详情", value: localAssociation.status.detail)
+                    if !localAssociation.matchedPluginIdentifiers.isEmpty { DetailRow(title: "本机插件记录", value: localAssociation.matchedPluginIdentifiers.joined(separator: ", ")) }
+                    if !localAssociation.associatedBundleIdentifiers.isEmpty { DetailRow(title: "关联 APP", value: localAssociation.associatedBundleIdentifiers.joined(separator: ", ")) }
+                    if !localAssociation.managedPackageIdentifiers.isEmpty { DetailRow(title: "Managed Package", value: localAssociation.managedPackageIdentifiers.joined(separator: ", ")) }
+                } else {
+                    DetailRow(title: "状态", value: associationPublishStatus ?? "正在通过 E9 共享读取服务核验本机库存…")
+                    DetailRow(title: "详情", value: "关联结果尚未持久化；在核验完成前不会推断为未安装，也不会允许绕过 Managed 关联的安装操作。")
+                }
+            }
+            if let localAssociation, !localAssociation.matchedPlugins.isEmpty {
+                Section("已确认的本机插件") {
+                        ForEach(localAssociation.matchedPlugins) { plugin in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(plugin.displayName).font(.headline)
+                                Text(plugin.identifier).font(.caption).foregroundColor(.secondary)
+                                if let version = plugin.version { Text("插件版本：\(version)").font(.caption2).foregroundColor(.secondary) }
+                                if !plugin.componentPaths.isEmpty { Text("组件：\(plugin.componentPaths.joined(separator: ", "))").font(.caption2) }
+                                let appIDs = plugin.associatedBundleIdentifiers + plugin.extendedAssociatedBundleIdentifiers
+                                if !appIDs.isEmpty { Text("关联 APP：\(Array(Set(appIDs)).sorted().joined(separator: ", "))").font(.caption2) }
+                            }.padding(.vertical, 3)
+                        }
+                }
+            }
+            if let description = package.description {
+                Section("完整描述") { Text(description.replacingOccurrences(of: "\n.", with: "\n")).font(.footnote).textSelection(.enabled) }
+            }
+            Section("获取与安装") {
+                if managedUpdateAvailable, let matchedManagedPackage, managedUpdateWorkflow != nil {
+                    Button { showingManagedUpdateConfirmation = true } label: {
+                        Label(isUpdatingManaged ? "Managed 更新中…" : "更新 Managed Package", systemImage: "arrow.triangle.2.circlepath")
+                    }.disabled(isUpdatingManaged)
+                    Text("仅对原始软件源、Component、Debian Package ID、Architecture 完全匹配的 Managed Package 开放。更新由 E6 替换、E8 Receipt/Manifest CAS 提交；不会交给 DPKG。当前入口只接收不完整插件 DEB；完整 DEB 在 source/job-bound E2 执行结果接入前会停止。")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                if let downloadedURL {
+                    Text("已完成大小与 SHA-256 校验：\(downloadedURL.lastPathComponent)").font(.footnote).foregroundColor(.green)
+                    Button { pendingAction = !dpkgPackages.contains(where: { $0.packageIdentifier.caseInsensitiveCompare(package.packageIdentifier) == .orderedSame && $0.currentState == .installed }) ? .install : .update; showingActionConfirmation = true } label: {
+                        Label(!dpkgPackages.contains(where: { $0.packageIdentifier.caseInsensitiveCompare(package.packageIdentifier) == .orderedSame && $0.currentState == .installed }) ? "确认安装" : "确认更新", systemImage: "square.and.arrow.down")
+                    }.disabled(hasManagedAssociation)
+                    if dpkgPackages.contains(where: { $0.packageIdentifier.caseInsensitiveCompare(package.packageIdentifier) == .orderedSame && $0.currentState == .installed }) {
+                        Button("重新安装") { pendingAction = .reinstall; showingActionConfirmation = true }
+                            .disabled(hasManagedAssociation)
+                    }
+                    if localAssociation == nil {
+                        Text("本机关联尚未完成验证；安装和重新安装入口暂时关闭。").font(.caption).foregroundColor(.secondary)
+                    } else if hasManagedAssociation {
+                        Text("本机匹配到 Managed Package。远端 Package 不会直接覆盖 Managed 文件；需通过 Managed Package 专用替换流程更新。").font(.caption).foregroundColor(.secondary)
+                    }
+                    Text("确认后进入 E1/E7 路由，由 Package Actions 创建/推进 InstallJob，再由 E6 DPKG Adapter 执行并复核库存。E9 只负责远端 Package 获取。")
+                        .font(.caption).foregroundColor(.secondary)
+                    if let matchedDPKGPackage {
+                        Button("卸载本机 DPKG Package", role: .destructive) { showingUninstallConfirmation = true }
+                            .disabled(matchedDPKGPackage.essential)
+                    }
+                } else {
+                    Button { Task { await download() } } label: { Label(isDownloading ? "下载并校验中…" : "获取 / 下载 DEB", systemImage: "arrow.down.circle") }
+                        .disabled(isDownloading || downloader == nil || downloadDirectory == nil)
+                }
+                if let associationPublishStatus { Text(associationPublishStatus).font(.footnote).foregroundColor(.secondary) }
+                if let status { Text(status).font(.footnote).foregroundColor(.secondary) }
+            }
+        }
+        .listStyle(.insetGrouped).navigationTitle(package.name ?? package.packageIdentifier).navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("确认\(pendingAction == .install ? "安装" : pendingAction == .update ? "更新" : "重新安装")？", isPresented: $showingActionConfirmation, titleVisibility: .visible) {
+            Button("确认执行") { if let downloadedURL { onInstall(downloadedURL, package, pendingAction) } }
+            Button("取消", role: .cancel) {}
+        } message: { Text("\(package.packageIdentifier) · \(package.version) · \(package.architecture)\n操作将创建持久化 InstallJob，并按 E1/E7 路由执行。") }
+        .confirmationDialog("确认更新 Managed Package？", isPresented: $showingManagedUpdateConfirmation, titleVisibility: .visible) {
+            Button("确认更新") {
+                guard let managed = matchedManagedPackage, let managedUpdateWorkflow else { return }
+                Task {
+                    isUpdatingManaged = true
+                    defer { isUpdatingManaged = false }
+                    do {
+                        _ = try await managedUpdateWorkflow.update(package: managed, from: package,
+                            userConfirmed: true)
+                        status = "Managed Package 更新已完成；E6 部署与 E8 Receipt 已提交。"
+                        await store.load()
+                    } catch { status = error.localizedDescription }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("当前入口只接收通过 E1/E7/Managed 准入的不完整插件 DEB。完整插件 DEB 因当前 E2 只有非转换预检且没有 source/job-bound 执行结果，暂时停止，不会伪造转换失败或转交 DPKG。")
+        }
+        .confirmationDialog("确认卸载 \(package.packageIdentifier)？", isPresented: $showingUninstallConfirmation, titleVisibility: .visible) {
+            Button("确认卸载", role: .destructive) { if let matchedDPKGPackage { onUninstall(matchedDPKGPackage) } }
+            Button("取消", role: .cancel) {}
+        } message: { Text(matchedDPKGPackage?.essential == true ? "Essential Package 受保护，不能卸载。" : "将调用 E6 DPKG Adapter，不会由 InjectManager 直接删除软件包文件。") }
+        .task(id: package.id) { await publishLocalAssociationIfAvailable() }
+    }
+    private func publishLocalAssociationIfAvailable() async {
+        guard let e9CatalogPublisher, let e9ManagedIdentityReader else {
+            associationPublishStatus = "E9 共享读取或发布服务未注入；安装入口保持关闭。"
+            return
+        }
+        do {
+            let revision = UInt64(max(1, Date().timeIntervalSince1970 * 1_000_000))
+            let association = try await RepositoryLocalPackageStateService().associationAndPublish(for: package,
+                managedPackageReader: e9ManagedIdentityReader, publisher: e9CatalogPublisher,
+                revision: revision, correlationID: "e9-local-association-\(package.id)-\(revision)")
+            persistedAssociation = association
+            associationPublishStatus = "本机 Package 关联已持久化。"
+        } catch { associationPublishStatus = "本机关联发布失败：\(error.localizedDescription)" }
+    }
+    private func download() async {
+        guard let downloader, let downloadDirectory else { return }
+        isDownloading = true; defer { isDownloading = false }
+        do {
+            downloadedURL = try await downloader.download(package, to: downloadDirectory)
+            status = "下载完成。只有通过索引声明的文件大小与 SHA-256 校验后才允许交给 E1。"
+        } catch { status = error.localizedDescription }
+    }
+}
+
+private struct RepositoryEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let repository: RepositoryRecord?
+    let onSave: (RepositoryRecord) -> Void
+    @State private var name: String
+    @State private var baseURL: String
+    @State private var distribution: String
+    @State private var components: String
+    @State private var keyringPath: String
+    @State private var keyFingerprint: String
+    @State private var isEnabled: Bool
+    @State private var errorMessage: String?
+
+    init(repository: RepositoryRecord?, onSave: @escaping (RepositoryRecord) -> Void) {
+        self.repository = repository; self.onSave = onSave
+        _name = State(initialValue: repository?.name ?? "")
+        _baseURL = State(initialValue: repository?.baseURL ?? "")
+        _distribution = State(initialValue: repository?.distribution ?? "")
+        _components = State(initialValue: repository?.components.joined(separator: " ") ?? "main")
+        _keyringPath = State(initialValue: repository?.trustedKeyringPath ?? "")
+        _keyFingerprint = State(initialValue: repository?.trustedKeyFingerprint ?? "")
+        _isEnabled = State(initialValue: repository?.isEnabled ?? true)
+    }
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("软件源") {
+                    TextField("名称", text: $name)
+                    TextField("HTTPS 地址（仓库根目录）", text: $baseURL).keyboardType(.URL).textInputAutocapitalization(.never)
+                    TextField("Distribution / Suite（留空为 Flat）", text: $distribution).textInputAutocapitalization(.never)
+                    TextField("Components（空格分隔）", text: $components).textInputAutocapitalization(.never)
+                    TextField("Keyring 文件路径（可稍后导入）", text: $keyringPath).textInputAutocapitalization(.never)
+                    TextField("固定签名者完整指纹（40/64 位十六进制）", text: $keyFingerprint).textInputAutocapitalization(.characters).autocorrectionDisabled(true)
+                    Toggle("启用软件源", isOn: $isEnabled)
+                }
+                if let errorMessage { Text(errorMessage).foregroundColor(.red) }
+                Section { Text("支持 Flat 仓库，以及 dists/<suite>/<component>/binary-<architecture>/Packages* 结构。只有通过 Release 签名和索引 SHA-256 校验的目录才可浏览/获取。")
+                    .font(.footnote).foregroundColor(.secondary) }
+            }
+            .navigationTitle(repository == nil ? "添加软件源" : "编辑软件源")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
+            }
+        }
+    }
+    private func save() {
+        let normalizedFingerprint = keyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard normalizedFingerprint.isEmpty || normalizedFingerprint.range(of: "^(?:[A-F0-9]{40}|[A-F0-9]{64})$", options: .regularExpression) != nil else { errorMessage = "签名者指纹必须是完整的 40 或 64 位十六进制指纹。"; return }
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let url = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil else { errorMessage = "请填写名称及有效的 HTTPS 仓库根地址。"; return }
+        let suite = distribution.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard suite.isEmpty || (suite.range(of: "^[A-Za-z0-9._+/-]+$", options: .regularExpression) != nil && !suite.hasPrefix("/") && !suite.split(separator: "/").contains("..")) else { errorMessage = "Distribution 格式无效。"; return }
+        let selectedComponents = components.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard selectedComponents.allSatisfy({ $0.range(of: "^[A-Za-z0-9._+/-]+$", options: .regularExpression) != nil && !$0.hasPrefix("/") && !$0.split(separator: "/").contains("..") }) else { errorMessage = "Components 格式无效。"; return }
+        let value = RepositoryRecord(id: repository?.id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            baseURL: url.absoluteString, distribution: suite, components: selectedComponents.isEmpty ? ["main"] : selectedComponents,
+            isEnabled: isEnabled, trustedKeyringPath: keyringPath.isEmpty ? nil : keyringPath, trustedKeyFingerprint: keyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().isEmpty ? nil : keyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+            lastRefresh: repository?.lastRefresh, refreshState: repository?.refreshState ?? "never", lastError: repository?.lastError,
+            keyringSHA256: repository?.keyringSHA256, verifiedReleaseSHA256: repository?.verifiedReleaseSHA256, verifiedIndexPath: repository?.verifiedIndexPath, verifiedReleaseFields: repository?.verifiedReleaseFields, verifiedSignerFingerprint: repository?.verifiedSignerFingerprint)
+        onSave(value); dismiss()
+    }
+}
+
+private struct InventorySearchField: View {
+    @Binding var text: String
+    let prompt: String
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+            TextField(prompt, text: $text).textInputAutocapitalization(.never).autocorrectionDisabled(true)
+            if !text.isEmpty { Button { text = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) } }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowSeparator(.hidden)
+    }
+}
+
+private struct SettingsInventoryPage: View {
+    @ObservedObject var store: InventoryPresentationStore
+    @State private var selectedRecoveryReport: CrossStoreReconciliationReport?
+    @State private var showRecoveryConfirmation = false
+    private var productName: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "InjectManager" }
+    private var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知" }
+    private var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知" }
+    private var architecture: String {
+        #if arch(arm64e)
+        return "arm64e"
+        #elseif arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "未知"
+        #endif
+    }
+    var body: some View {
+        List {
+            Section("通用") {
+                Picker("语言", selection: Binding(get: { store.userSettings.language }, set: { value in Task { await store.updateSettings { $0.language = value } } })) {
+                    ForEach(AppLanguagePreference.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                }
+                Toggle("显示系统应用", isOn: Binding(get: { store.userSettings.applicationDisplay.showSystemApplications }, set: { value in Task { await store.updateSettings { $0.applicationDisplay.showSystemApplications = value } } }))
+                    .disabled(store.isSavingSettings)
+            }
+            Section("注入链路设置") {
+                Toggle("完整软件类 DEB：转换失败后转交 RootHide Patcher", isOn: debBinding(\.completeSoftwareConversionFailureToRootHidePatcher))
+                Toggle("完整插件类 DEB：转换失败后自身安装", isOn: debBinding(\.completePluginConversionFailureToManaged))
+                Toggle("未知类型 DEB：交系统管包安装", isOn: debBinding(\.unknownDEBToDPKG))
+                Text("以上开关只保存用户策略，不负责识别 DEB、决定路由或执行安装。转换成功的完整 DEB 始终交系统 DPKG。自身安装仍须通过 Managed Package 准入检查。")
+                    .font(.footnote).foregroundColor(.secondary)
+                if store.isSavingSettings { ProgressView("保存设置…") }
+            }.disabled(store.isSavingSettings)
+            Section("Managed Package · 跨存储恢复与对账") {
+                Button { Task { await store.refreshReconciliation() } } label: {
+                    Label("刷新待对账事务", systemImage: "arrow.clockwise")
+                }
+                if let status = store.recoveryStatus {
+                    Text(status).font(.footnote).foregroundColor(.secondary)
+                }
+                if store.reconciliationReports.isEmpty {
+                    Text("当前没有待处理的对账报告。").foregroundColor(.secondary)
+                }
+                ForEach(store.reconciliationReports, id: \.journalID) { report in
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(report.packageIdentifier).font(.headline)
+                        Text("Journal：\(report.journalID)").font(.caption2).textSelection(.enabled)
+                        HStack {
+                            Text(report.outcome.rawValue).font(.caption).foregroundColor(report.outcome == .committedConsistent || report.outcome == .preCommitConsistent ? .green : .orange)
+                            Spacer()
+                            Text("检查 \(report.checkedPathCount) 个路径").font(.caption2).foregroundColor(.secondary)
+                        }
+                        Text(report.diagnostic).font(.footnote).foregroundColor(.secondary)
+                        if !report.mismatchedPaths.isEmpty {
+                            DisclosureGroup("不匹配路径（\(report.mismatchedPaths.count)）") {
+                                ForEach(report.mismatchedPaths, id: \.self) { path in
+                                    Text(path).font(.caption2).textSelection(.enabled)
+                                }
+                            }
+                        }
+                        if report.outcome == .committedConsistent || report.outcome == .preCommitConsistent {
+                            Button(report.outcome == .committedConsistent ? "确认新版本已提交" : "确认更新未提交") {
+                                selectedRecoveryReport = report
+                                showRecoveryConfirmation = true
+                            }.buttonStyle(.borderedProminent)
+                        } else {
+                            Label("证据冲突：仅提供诊断，不开放状态确认", systemImage: "exclamationmark.triangle")
+                                .font(.caption).foregroundColor(.orange)
+                        }
+                    }.padding(.vertical, 5)
+                }
+            }
+            Section("Package Actions · InstallJob 历史") {
+                Button { Task { await store.loadRecentJobs() } } label: { Label("刷新任务历史", systemImage: "arrow.clockwise") }
+                if store.recentJobs.isEmpty { Text("暂无任务记录。") .foregroundColor(.secondary) }
+                ForEach(store.recentJobs) { job in
+                    NavigationLink { InstallJobHistoryDetail(job: job) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack { Text(job.operation.rawValue).font(.headline); Spacer(); Text(job.state.rawValue).font(.caption).foregroundColor(job.state == .completed ? .green : .secondary) }
+                            Text(job.id.rawValue).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
+                            Text("创建：\(job.createdAt.formatted(date: .abbreviated, time: .shortened)) · 更新：\(job.updatedAt.formatted(date: .abbreviated, time: .shortened))").font(.caption2).foregroundColor(.secondary)
+                            if let failure = job.lastFailureCode { Text("诊断：\(failure)").font(.caption2).foregroundColor(.orange) }
+                        }.padding(.vertical, 3)
+                    }
+                }
+            }
+            Section("关于") {
+                DetailRow(title: "软件名称", value: productName)
+                DetailRow(title: "版本与 Build", value: "\(version) (\(build))")
+                DetailRow(title: "系统架构", value: architecture)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("设置")
+        .confirmationDialog("确认对账结果？", isPresented: $showRecoveryConfirmation, titleVisibility: .visible) {
+            if let report = selectedRecoveryReport {
+                if report.outcome == .committedConsistent {
+                    Button("确认新版本已提交") { Task { await store.resolveReconciliation(report, as: .committed) } }
+                } else if report.outcome == .preCommitConsistent {
+                    Button("确认更新未提交") { Task { await store.resolveReconciliation(report, as: .preCommitRolledBack) } }
+                }
+            }
+            Button("取消", role: .cancel) { selectedRecoveryReport = nil }
+        } message: {
+            Text("系统将重新读取 Journal、Manifest、Receipt 和实际文件摘要。此操作只确认事务状态，不会写入、覆盖或回滚文件。")
+        }
+    }
+    private func debBinding(_ keyPath: WritableKeyPath<DEBInstallationPolicySettings, Bool>) -> Binding<Bool> {
+        Binding(get: { store.userSettings.debInstallation[keyPath: keyPath] }, set: { value in
+            Task { await store.updateSettings { $0.debInstallation[keyPath: keyPath] = value } }
+        })
+    }
+}
+private struct InstallJobHistoryDetail: View {
+    let job: InstallJob
+    var body: some View {
+        List {
+            Section("任务身份") {
+                DetailRow(title: "任务 ID", value: job.id.rawValue)
+                DetailRow(title: "操作", value: job.operation.rawValue)
+                DetailRow(title: "状态", value: job.state.rawValue)
+                DetailRow(title: "修订", value: String(job.revision))
+            }
+            Section("时间") {
+                DetailRow(title: "创建时间", value: job.createdAt.formatted(date: .complete, time: .standard))
+                DetailRow(title: "更新时间", value: job.updatedAt.formatted(date: .complete, time: .standard))
+            }
+            Section("诊断") {
+                DetailRow(title: "最后失败代码", value: job.lastFailureCode ?? "无")
+                Text("任务历史为持久化状态记录。处于待对账状态的任务不会因 UI 显示成功或重新打开页面而自动变为完成。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("任务详情")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private func ownershipTitle(_ owner: InventoryOwnership) -> String {
+    switch owner { case .packageManager: return "DPKG Package"; case .injectManager: return "Managed Package"; case .unknown: return "Unknown · 不可管控" }
+}
+private func packageKindTitle(_ kind: InventoryPackageKind) -> String {
+    switch kind { case .dpkgPackage: return "DPKG Package"; case .managedPackage: return "Managed Package"; case .looseComponent, .unknown: return "Unknown Package" }
+}
+private struct DetailRow: View {
+    let title: String; let value: String
+    var body: some View { VStack(alignment: .leading, spacing: 3) { Text(title).font(.caption).foregroundColor(.secondary); Text(value).font(.body).textSelection(.enabled) } }
+}
+#endif

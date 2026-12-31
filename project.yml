@@ -1,0 +1,52 @@
+name: InjectManager
+options:
+  bundleIdPrefix: cn.yfen
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+packages:
+  InjectManagerCore:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    PRODUCT_BUNDLE_IDENTIFIER: cn.yfen.injectmanager
+    MARKETING_VERSION: "0.1.31"
+    CURRENT_PROJECT_VERSION: "131"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SWIFT_EMIT_LOC_STRINGS: "YES"
+targets:
+  InjectManager:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: BuildSupport/InjectManager.xcconfig
+      Release: BuildSupport/InjectManager.xcconfig
+    sources:
+      - path: App
+    dependencies:
+      - package: InjectManagerCore
+        product: InjectManager
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cn.yfen.injectmanager
+        MARKETING_VERSION: "0.1.31"
+        CURRENT_PROJECT_VERSION: "131"
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        ENABLE_PREVIEWS: "YES"
+schemes:
+  InjectManager:
+    build:
+      targets:
+        InjectManager: all
+    run:
+      config: Debug
+    archive:
+      config: Release

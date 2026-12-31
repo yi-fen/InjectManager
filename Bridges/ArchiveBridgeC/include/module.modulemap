@@ -1,0 +1,4 @@
+module InjectManagerArchiveBridgeC {
+    header "InjectManagerArchiveBridge.h"
+    export *
+}
