@@ -1464,7 +1464,7 @@ private struct RepositoryCategoriesPage: View {
         .fileImporter(isPresented: $showingKeyImporter, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             do {
                 guard let url = try result.get().first else { return }
-                let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                let root = try InjectManagerApplicationDirectories.applicationSupportURL(create: true)
                     .appendingPathComponent("InjectManager/RepositoryKeyrings", isDirectory: true)
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
                 let staged = root.appendingPathComponent(".\(repository.id.uuidString).\(UUID().uuidString).staged")

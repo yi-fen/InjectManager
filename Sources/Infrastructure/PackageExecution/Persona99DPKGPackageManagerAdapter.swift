@@ -25,7 +25,10 @@ public struct Persona99DPKGPackageManagerAdapter: E6DPKGPackageManagerPort, Send
         // Stage in the app-owned temporary container, never under /var/lib/dpkg:
         // the app process is not Persona99 and must not need write access to the
         // package-manager database merely to prepare an immutable input snapshot.
-        let snapshotRoot = Self.stagingDirectory(temporaryDirectory: FileManager.default.temporaryDirectory)
+        let resolvedTemporaryDirectory = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let snapshotRoot = Self.stagingDirectory(temporaryDirectory: resolvedTemporaryDirectory)
         try DurablePOSIXFile.ensurePrivateDirectory(snapshotRoot)
         let snapshot = snapshotRoot.appendingPathComponent(UUID().uuidString + ".deb")
         // Register cleanup before publication: writeAtomically may report a durability

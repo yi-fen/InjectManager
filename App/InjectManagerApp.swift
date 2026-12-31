@@ -33,7 +33,7 @@ struct InjectManagerUIApp: App {
     private func bootstrapIfNeeded() async {
         guard compositionRoot == nil, startupError == nil else { return }
         do {
-            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let support = try InjectManagerApplicationDirectories.applicationSupportURL(create: true)
                 .appendingPathComponent("InjectManager", isDirectory: true)
             compositionRoot = try await ApplicationCompositionRoot.makeForCurrentEnvironment(
                 databaseURL: support.appendingPathComponent("injectmanager.sqlite3"))
