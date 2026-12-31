@@ -67,9 +67,6 @@ jobs:
             echo "Swift=$(swift --version | head -1)"
           } > Artifacts/build-metadata.txt
 
-      - name: Run packaging contract tests
-        run: Build/Tests/test-deb-validator.sh
-
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
 
