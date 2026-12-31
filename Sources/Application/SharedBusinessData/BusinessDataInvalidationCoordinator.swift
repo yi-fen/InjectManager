@@ -55,7 +55,13 @@ public struct BusinessDataInvalidationCoordinator: Sendable {
                 if let recorder = recoveryOutcomeRecorders[consumer] {
                     try await recorder.recordRecoveryOutcome(eventID: event.id, outcome: outcome)
                 }
-                guard outcome == .completed else { continue }
+                // Domains with a durable blocked-outcome recorder (currently E3/E4/E5)
+                // have accepted the terminal state for this generation. Do not replay the
+                // same freshness event on every launch; future source revisions create a
+                // new event. Consumers such as E9 intentionally remain unacknowledged while
+                // they are waiting for a missing prerequisite snapshot.
+                let hasDurableBlockedOutcomeRecorder = outcome == .blocked && recoveryOutcomeRecorders[consumer] != nil
+                guard outcome == .completed || hasDurableBlockedOutcomeRecorder else { continue }
                 try await lifecycle.acknowledgeInvalidation(id: event.id, consumer: consumer)
                 completed += 1
             }

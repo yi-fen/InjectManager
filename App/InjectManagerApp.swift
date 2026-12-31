@@ -22,7 +22,7 @@ struct InjectManagerUIApp: App {
                 } else if let startupError {
                     Text("InjectManager 初始化失败：\(startupError)")
                 } else {
-                    ProgressView("正在检测注入环境…")
+                    ProgressView("正在初始化数据库、越狱环境与恢复任务…")
                 }
             }
             .task { await bootstrapIfNeeded() }

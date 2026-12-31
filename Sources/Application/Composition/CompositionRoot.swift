@@ -300,7 +300,14 @@ public struct ApplicationCompositionRoot: Sendable {
             .e3PluginAnalysis: { _ in return .blocked },
             .e4ApplicationAnalysis: { _ in return .blocked },
             .e5CompatibilityConfiguration: { _ in return .blocked },
-            .e6InstallationDeployment: { _ in
+            .e6InstallationDeployment: { context in
+                // E8 inventory records are dependency notifications, not interrupted E6
+                // transactions. A full E6 journal/DPKG/projection recovery per inventory
+                // entity made the first post-scan launch replay the same recovery hundreds
+                // of times and could keep the launch gate busy while heating the device.
+                if context.event.sourceOwner == .e8Inventory {
+                    return .completed
+                }
                 guard let e6RecoveryCoordinator else { return .blocked }
                 _ = try await e6RecoveryCoordinator.recoverAtStartup()
                 try await managedPackageRepository.reconcileInventoryProjection()
