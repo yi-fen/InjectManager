@@ -47,6 +47,13 @@ public enum Persona99WorkerEntrypoint {
             try Worker.writePrivateResponse(JSONEncoder().encode(response), path: responsePath)
             _exit(0)
         } catch {
+            // The response channel itself can fail (ownership/path/persona container). Keep a
+            // second diagnostic channel through the spawned process's stderr so the parent can
+            // report the original failure instead of only observing exit=70 and an empty file.
+            let diagnostic = "Persona99 worker failure: \(error.localizedDescription)\n"
+            diagnostic.withCString { pointer in
+                _ = Darwin.write(STDERR_FILENO, pointer, Int(strlen(pointer)))
+            }
             let response = Persona99WorkerResponse(ok: false, message: error.localizedDescription, exists: false, isDirectory: false, isSymbolicLink: false)
             try? Worker.writePrivateResponse(JSONEncoder().encode(response), path: responsePath)
             _exit(70)
@@ -550,6 +557,20 @@ public enum Persona99WorkerEntrypoint {
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else { throw FileMutationError.privilegeUnavailable("无法初始化 Persona99 Worker 属性。") }
         defer { posix_spawnattr_destroy(&attributes) }
+
+        var fileActions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&fileActions) == 0 else { throw FileMutationError.privilegeUnavailable("无法初始化 Persona99 Worker 文件动作。") }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        var stderrPipe: [Int32] = [-1, -1]
+        guard pipe(&stderrPipe) == 0 else { throw FileMutationError.commandFailed("创建 Worker 诊断管道失败：\(errno)") }
+        defer {
+            if stderrPipe[0] >= 0 { close(stderrPipe[0]) }
+            if stderrPipe[1] >= 0 { close(stderrPipe[1]) }
+        }
+        posix_spawn_file_actions_addclose(&fileActions, stderrPipe[0])
+        posix_spawn_file_actions_adddup2(&fileActions, stderrPipe[1], STDERR_FILENO)
+        posix_spawn_file_actions_addclose(&fileActions, stderrPipe[1])
+
         let a = im_worker_spawn_persona(&attributes, 99, 1)
         let b = im_worker_spawn_uid(&attributes, 0)
         let c = im_worker_spawn_gid(&attributes, 0)
@@ -566,10 +587,11 @@ public enum Persona99WorkerEntrypoint {
             argv.withUnsafeMutableBufferPointer { av in
                 env.withUnsafeMutableBufferPointer { ev in
                     guard let argvBase = av.baseAddress, let envBase = ev.baseAddress else { return EINVAL }
-                    return posix_spawn(&pid, executableCString, nil, &attributes, argvBase, envBase)
+                    return posix_spawn(&pid, executableCString, &fileActions, &attributes, argvBase, envBase)
                 }
             }
         }
+        if stderrPipe[1] >= 0 { close(stderrPipe[1]); stderrPipe[1] = -1 }
         guard spawned == 0 else {
             let reason = String(cString: strerror(spawned))
             let entitlementHint = spawned == EPERM
@@ -590,14 +612,34 @@ public enum Persona99WorkerEntrypoint {
         let terminationSignal = status & 0x7f
         let exitCode = (status >> 8) & 0xff
         let waitSummary = "exit=\(exitCode), signal=\(terminationSignal), rawStatus=\(status)"
+
+        var stderrData = Data()
+        if stderrPipe[0] >= 0 {
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stderrData.count < 16_384 {
+                let readCount = buffer.withUnsafeMutableBytes { raw in
+                    Darwin.read(stderrPipe[0], raw.baseAddress, raw.count)
+                }
+                if readCount == 0 { break }
+                if readCount < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                stderrData.append(contentsOf: buffer[0..<readCount])
+            }
+        }
+        let stderrText = String(decoding: stderrData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stderrSuffix = stderrText.isEmpty ? "" : "\nWorker 诊断：\(stderrText.suffix(1_200))"
+
         let responseData: Data
         do {
             responseData = try Data(contentsOf: responseURL)
         } catch {
-            throw FileMutationError.commandFailed("Persona99 Worker 响应文件不可读（op=\(operation), \(waitSummary), destination=\(destination)）：\(error.localizedDescription)")
+            throw FileMutationError.commandFailed("Persona99 Worker 响应文件不可读（op=\(operation), \(waitSummary), destination=\(destination)）：\(error.localizedDescription)\(stderrSuffix)")
         }
         guard !responseData.isEmpty else {
-            throw FileMutationError.commandFailed("Persona99 Worker 未写入响应（op=\(operation), \(waitSummary), destination=\(destination)）。")
+            throw FileMutationError.commandFailed("Persona99 Worker 未写入响应（op=\(operation), \(waitSummary), destination=\(destination)）。\(stderrSuffix)")
         }
         let response: Persona99WorkerResponse
         do {
@@ -605,10 +647,11 @@ public enum Persona99WorkerEntrypoint {
         } catch {
             let textPreview = String(data: responseData.prefix(800), encoding: .utf8)
                 ?? responseData.prefix(128).map { String(format: "%02x", $0) }.joined()
-            throw FileMutationError.commandFailed("Persona99 Worker 响应格式错误（op=\(operation), \(waitSummary), bytes=\(responseData.count), destination=\(destination)）：\(error.localizedDescription)；原始响应：\(textPreview)")
+            throw FileMutationError.commandFailed("Persona99 Worker 响应格式错误（op=\(operation), \(waitSummary), bytes=\(responseData.count), destination=\(destination)）：\(error.localizedDescription)；原始响应：\(textPreview)\(stderrSuffix)")
         }
         guard response.ok, terminationSignal == 0, exitCode == 0 else {
-            throw FileMutationError.commandFailed(response.message ?? "Persona99 Worker 异常退出（\(waitSummary)）。")
+            let message = response.message ?? "Persona99 Worker 异常退出（\(waitSummary)）。"
+            throw FileMutationError.commandFailed(message + stderrSuffix)
         }
         return response
     }

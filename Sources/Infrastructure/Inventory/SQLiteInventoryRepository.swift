@@ -595,6 +595,10 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
                 }
             }
             try mergeSupersededUnknownPlugins(db, records: records)
+            // Global stale deletion is gated on a complete scan. Exact ENOENT evidence for
+            // an Unknown loose code component is strong enough to prune that row even when
+            // unrelated DPKG/list warnings make the broader scan incomplete.
+            try deleteConfirmedMissingLoosePlugins(db)
             if metadata.isComplete {
                 try deleteStalePlugins(db, currentIdentifiers: Set(records.map { $0.identifier }))
             }
@@ -1532,6 +1536,72 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
             let deletePlugin = try Self.prepare(db, "DELETE FROM inventory_plugins WHERE plugin_id=? AND ownership='unknown';")
             defer { sqlite3_finalize(deletePlugin) }
             Self.bind(oldID, deletePlugin, 1); try Self.step(db, deletePlugin)
+        }
+    }
+
+    /// Prunes only path-derived Unknown plugins whose code component path itself returns
+    /// ENOENT/ENOTDIR. Permission, I/O and symlink-resolution failures retain the row.
+    /// DPKG/Managed identities are owned by their package/receipt workflows and are never
+    /// removed by this filesystem heuristic.
+    private func deleteConfirmedMissingLoosePlugins(_ db: OpaquePointer) throws {
+        let query = try Self.prepare(db, """
+            SELECT p.plugin_id, c.component_path
+            FROM inventory_plugins p
+            JOIN inventory_plugin_components c ON c.plugin_id = p.plugin_id
+            WHERE p.ownership = 'unknown'
+              AND IFNULL(p.package_id, '') = ''
+              AND c.component_kind IN ('Dylib', 'Framework', 'Bundle')
+              AND NOT EXISTS (SELECT 1 FROM managed_package_plugins m WHERE m.plugin_id = p.plugin_id);
+            """)
+        defer { sqlite3_finalize(query) }
+
+        var missingByPlugin: [String: Bool] = [:]
+        while true {
+            let rc = sqlite3_step(query)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw Self.error(db) }
+            let pluginID = Self.text(query, 0) ?? ""
+            let path = Self.text(query, 1) ?? ""
+            guard !pluginID.isEmpty, !path.isEmpty else { continue }
+            let isMissing = Self.isConfirmedAbsentCodeComponent(path)
+            missingByPlugin[pluginID] = (missingByPlugin[pluginID] ?? true) && isMissing
+        }
+
+        for (pluginID, allCodeComponentsMissing) in missingByPlugin where allCodeComponentsMissing {
+            for table in ["inventory_plugin_components", "inventory_plugin_relations",
+                          "inventory_plugin_associations", "application_plugin_settings",
+                          "plugin_injection_settings"] {
+                let deleteChildren = try Self.prepare(db, "DELETE FROM \(table) WHERE plugin_id=?;")
+                Self.bind(pluginID, deleteChildren, 1)
+                try Self.step(db, deleteChildren)
+                sqlite3_finalize(deleteChildren)
+            }
+            let deletePlugin = try Self.prepare(db, """
+                DELETE FROM inventory_plugins
+                WHERE plugin_id=? AND ownership='unknown' AND IFNULL(package_id, '')='';
+                """)
+            Self.bind(pluginID, deletePlugin, 1)
+            try Self.step(db, deletePlugin)
+            sqlite3_finalize(deletePlugin)
+        }
+    }
+
+    private static func isConfirmedAbsentCodeComponent(_ rawPath: String) -> Bool {
+        let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        var candidates = [DurablePOSIXFile.canonicalSystemPath(standardized)]
+        #if canImport(Darwin)
+        let isBootstrapRelative = standardized == "/usr" || standardized.hasPrefix("/usr/")
+            || standardized == "/Library" || standardized.hasPrefix("/Library/")
+        if isBootstrapRelative,
+           let mapped = RuntimeJailbreakBridge.rootHidePhysicalPath(for: standardized) {
+            let resolved = URL(fileURLWithPath: mapped).standardizedFileURL.path
+            if !resolved.isEmpty, resolved != candidates[0] { candidates.append(resolved) }
+        }
+        #endif
+        return candidates.allSatisfy { path in
+            var status = stat()
+            if lstat(path, &status) == 0 { return false }
+            return errno == ENOENT || errno == ENOTDIR
         }
     }
 

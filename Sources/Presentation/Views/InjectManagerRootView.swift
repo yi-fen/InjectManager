@@ -120,7 +120,7 @@ private final class InventoryPresentationStore: ObservableObject {
                 let job = try await packageActions.uninstall(local: package, userConfirmed: true)
                 packageActionStatus = job.state == .completed ? "软件包已卸载。" : "卸载任务已提交，系统确认完成后会更新列表。"
             case .unknown:
-                throw PackageActionError.localPackageNotHealthy
+                throw PackageActionError.installationFailed("Unknown 松散组件没有 DPKG/Managed 卸载回执，不能按包卸载；若已从文件系统删除，请下拉刷新，确认主组件不存在后会自动清理库存记录。")
             }
             await load()
             await loadRecentJobs()
