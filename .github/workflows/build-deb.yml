@@ -1,4 +1,4 @@
-name: InjectManager Build143 Roothide DEB
+name: InjectManager Build144 Roothide DEB
 
 on:
   workflow_dispatch:
@@ -7,12 +7,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: injectmanager-build143-${{ github.ref }}
+  group: injectmanager-build144-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build-deb:
-    name: Build InjectManager 0.1.43 Build143 (${{ matrix.jailbreak_environment }})
+    name: Build InjectManager 0.1.44 Build144 (${{ matrix.jailbreak_environment }})
     runs-on: macos-latest
     timeout-minutes: 90
     strategy:
@@ -21,8 +21,8 @@ jobs:
         jailbreak_environment: [roothide]
     env:
       PACKAGE_MODE: ${{ matrix.jailbreak_environment }}
-      PRODUCT_VERSION: 0.1.43
-      PRODUCT_BUILD: 143
+      PRODUCT_VERSION: 0.1.44
+      PRODUCT_BUILD: 144
       PACKAGE_ID: cn.yfen.injectmanager
     steps:
       - name: Checkout source
@@ -141,7 +141,7 @@ jobs:
       - name: Upload environment-specific DEB and audit evidence
         uses: actions/upload-artifact@v4
         with:
-          name: InjectManager-0.1.43-Build143-${{ matrix.jailbreak_environment }}-DEB
+          name: InjectManager-0.1.44-Build144-${{ matrix.jailbreak_environment }}-DEB
           path: |
             Artifacts/*.deb
             Artifacts/SHA256SUMS.txt

@@ -104,6 +104,7 @@ private final class InventoryPresentationStore: ObservableObject {
             let message = "卸载未完成：\(error.localizedDescription)"
             packageActionStatus = message
             lastError = message
+            await load()
             await loadRecentJobs()
         }
     }
@@ -128,6 +129,7 @@ private final class InventoryPresentationStore: ObservableObject {
             let message = "操作未完成：\(error.localizedDescription)"
             packageActionStatus = message
             lastError = message
+            await load()
             await loadRecentJobs()
         }
     }

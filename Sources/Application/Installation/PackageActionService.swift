@@ -175,26 +175,40 @@ public struct PackageActionService: Sendable {
     public func uninstall(local: InventoryDPKGPackage, purge: Bool = false,
                           userConfirmed: Bool) async throws -> InstallJob {
         try requireConfirmation(userConfirmed)
-        guard local.currentState == .installed, !local.essential else {
-            throw local.essential ? PackageActionError.essentialPackageProtected : PackageActionError.localPackageNotHealthy
-        }
         let job = try await begin(operation: .uninstall)
         do {
             _ = try await jobs.apply(.inputIdentified, to: job.id)
             _ = try await jobs.apply(.packageClassified, to: job.id)
             _ = try await jobs.apply(.routeSelected, to: job.id)
             _ = try await jobs.apply(.installationPlanned, to: job.id)
+
+            // E8 can lag an external Cydia/Sileo/dpkg removal. The live package database
+            // is authoritative for whether a remove command still needs to be dispatched.
             let before = try await manager.query(packageIdentifier: local.packageIdentifier)
-            guard before.state == .installed else { throw PackageActionError.localPackageNotHealthy }
+            let alreadyAbsent = before.state == .notInstalled
+            if !alreadyAbsent {
+                guard before.state == .installed, !local.essential else {
+                    if local.essential { throw PackageActionError.essentialPackageProtected }
+                    throw PackageActionError.localPackageNotHealthy
+                }
+            }
+
             let intent = DPKGExecutionIntent(jobID: job.id, operation: .uninstall, packageIdentifier: local.packageIdentifier, previousVersion: before.installedVersion ?? local.version, purge: purge)
             try await jobs.saveDPKGIntent(intent)
             _ = try await jobs.apply(.executionStarted, to: job.id)
             try await markIntent(job.id, phase: .executing)
-            let removed = try await dpkg.remove(packageIdentifier: local.packageIdentifier, purge: purge)
-            guard removed.state == .notInstalled else {
-                throw PackageActionError.executionNotVerified(removed.diagnostic)
+
+            if alreadyAbsent {
+                // dpkg already removed the payload (possibly leaving config files); do not
+                // invoke `dpkg -r` again and mistake "not installed" for an action failure.
+                try await markIntent(job.id, phase: .commandReturned)
+            } else {
+                let removed = try await dpkg.remove(packageIdentifier: local.packageIdentifier, purge: purge)
+                guard removed.state == .notInstalled else {
+                    throw PackageActionError.executionNotVerified(removed.diagnostic)
+                }
+                try await markIntent(job.id, phase: .commandReturned)
             }
-            try await markIntent(job.id, phase: .commandReturned)
             _ = try await jobs.apply(.verificationStarted, to: job.id)
             try await markIntent(job.id, phase: .verifying)
             _ = try await jobs.apply(.inventoryCommitStarted, to: job.id)

@@ -91,8 +91,15 @@ public struct JailbreakFileMutationExecutor: JailbreakFileMutationExecuting, DPK
 
     public func readData(at url: URL) throws -> Data {
         #if canImport(Darwin)
-        let result = fileManager.temporaryDirectory.appendingPathComponent("im-persona99-read-\(UUID().uuidString)")
-        defer { try? fileManager.removeItem(at: result) }
+        // The privileged worker validates the result file's parent as a 0700 channel
+        // directory. iOS's shared temporary directory is not private, so each read gets
+        // its own randomly named private subdirectory.
+        let resultDirectory = fileManager.temporaryDirectory
+            .appendingPathComponent("im-persona99-read-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: resultDirectory, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: NSNumber(value: 0o700)])
+        let result = resultDirectory.appendingPathComponent("result.data")
+        defer { try? fileManager.removeItem(at: resultDirectory) }
         _ = try Persona99ExecutionCore.execute(operation: "read", destination: url, result: result)
         return try Data(contentsOf: result, options: [.mappedIfSafe])
         #else

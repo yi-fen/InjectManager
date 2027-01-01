@@ -385,6 +385,30 @@ public enum Persona99WorkerEntrypoint {
         }
 
         private static func publish(_ bytes: Data, parentFD: Int32, leaf: String, replace: Bool, expectedOld: String?) throws {
+            // A previous attempt may have published this file and then failed during
+            // readback verification. Retrying the same immutable install payload is safe
+            // and must not turn RENAME_EXCL/EEXIST into a permanent half-installed state.
+            if !replace {
+                var existingStat = stat()
+                let statResult = leaf.withCString {
+                    fstatat(parentFD, $0, &existingStat, AT_SYMLINK_NOFOLLOW)
+                }
+                if statResult == 0 {
+                    let existingFD = try openRegular(parentFD, leaf, flags: O_RDONLY)
+                    let existingBytes: Data
+                    do {
+                        existingBytes = try readAll(existingFD)
+                        close(existingFD)
+                    } catch {
+                        close(existingFD)
+                        throw error
+                    }
+                    if existingBytes == bytes { return }
+                } else if errno != ENOENT {
+                    throw WorkerError.system("fstatat existing install destination", errno)
+                }
+            }
+
             let temp = ".injectmanager-\(UUID().uuidString).tmp"
             let tempFD = temp.withCString { openat(parentFD, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600)) }
             guard tempFD >= 0 else { throw WorkerError.system("create exclusive temporary", errno) }

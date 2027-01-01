@@ -595,10 +595,10 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
                 }
             }
             try mergeSupersededUnknownPlugins(db, records: records)
-            // Global stale deletion is gated on a complete scan. Exact ENOENT evidence for
-            // an Unknown loose code component is strong enough to prune that row even when
-            // unrelated DPKG/list warnings make the broader scan incomplete.
-            try deleteConfirmedMissingLoosePlugins(db)
+            // Global stale deletion is gated on a complete scan. Exact ENOENT evidence plus
+            // an Unknown identity or authoritative DPKG removal is strong enough to prune a
+            // code-component row even when unrelated scan warnings make the broader scan incomplete.
+            try deleteConfirmedMissingUninstalledCodePlugins(db)
             if metadata.isComplete {
                 try deleteStalePlugins(db, currentIdentifiers: Set(records.map { $0.identifier }))
             }
@@ -1539,19 +1539,45 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
         }
     }
 
-    /// Prunes only path-derived Unknown plugins whose code component path itself returns
-    /// ENOENT/ENOTDIR. Permission, I/O and symlink-resolution failures retain the row.
-    /// DPKG/Managed identities are owned by their package/receipt workflows and are never
-    /// removed by this filesystem heuristic.
-    private func deleteConfirmedMissingLoosePlugins(_ db: OpaquePointer) throws {
+    /// Prunes inventory rows only when every code component has explicit ENOENT/ENOTDIR
+    /// evidence and the identity is not Managed. This covers:
+    /// 1. path-derived Unknown loose plugins without a package identity;
+    /// 2. DPKG plugins whose package is authoritatively absent/config-only in E8.
+    /// Permission, I/O, symlink-resolution failures and residual code files retain the row.
+    private func deleteConfirmedMissingUninstalledCodePlugins(_ db: OpaquePointer) throws {
+        func absentPackagePredicate(_ pluginQualifier: String) -> String {
+            let identityMatch = """
+                d.package_id = \(pluginQualifier).package_id
+                AND COALESCE(d.package_database_root, '') = COALESCE(\(pluginQualifier).package_database_root, '')
+                AND COALESCE(d.architecture, '') = COALESCE(\(pluginQualifier).architecture, '')
+                """
+            return """
+            (
+                EXISTS (
+                    SELECT 1 FROM inventory_dpkg_packages d
+                    WHERE \(identityMatch)
+                      AND d.current_state IN ('not-installed', 'config-files')
+                )
+                OR NOT EXISTS (
+                    SELECT 1 FROM inventory_dpkg_packages d
+                    WHERE \(identityMatch)
+                      AND d.current_state NOT IN ('not-installed', 'config-files')
+                )
+            )
+            """
+        }
         let query = try Self.prepare(db, """
             SELECT p.plugin_id, c.component_path
             FROM inventory_plugins p
             JOIN inventory_plugin_components c ON c.plugin_id = p.plugin_id
-            WHERE p.ownership = 'unknown'
-              AND IFNULL(p.package_id, '') = ''
-              AND c.component_kind IN ('Dylib', 'Framework', 'Bundle')
-              AND NOT EXISTS (SELECT 1 FROM managed_package_plugins m WHERE m.plugin_id = p.plugin_id);
+            WHERE c.component_kind IN ('Dylib', 'Framework', 'Bundle')
+              AND NOT EXISTS (SELECT 1 FROM managed_package_plugins m WHERE m.plugin_id = p.plugin_id)
+              AND (
+                    (p.ownership = 'unknown' AND IFNULL(p.package_id, '') = '')
+                 OR (p.ownership = 'packageManager'
+                     AND IFNULL(p.package_id, '') <> ''
+                     AND \(absentPackagePredicate("p")))
+              );
             """)
         defer { sqlite3_finalize(query) }
 
@@ -1578,7 +1604,14 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
             }
             let deletePlugin = try Self.prepare(db, """
                 DELETE FROM inventory_plugins
-                WHERE plugin_id=? AND ownership='unknown' AND IFNULL(package_id, '')='';
+                WHERE plugin_id=?
+                  AND NOT EXISTS (SELECT 1 FROM managed_package_plugins m WHERE m.plugin_id = inventory_plugins.plugin_id)
+                  AND (
+                        (ownership='unknown' AND IFNULL(package_id, '')='')
+                     OR (ownership='packageManager'
+                         AND IFNULL(package_id, '') <> ''
+                         AND \(absentPackagePredicate("inventory_plugins")))
+                  );
                 """)
             Self.bind(pluginID, deletePlugin, 1)
             try Self.step(db, deletePlugin)
