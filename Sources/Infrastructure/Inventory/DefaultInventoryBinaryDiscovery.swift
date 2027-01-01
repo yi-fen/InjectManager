@@ -92,7 +92,8 @@ public struct DefaultInventoryBinaryDiscovery: InventoryBinaryDiscovering, Senda
             records.append(InventoryApplication(bundleIdentifier: app.bundleIdentifier, displayName: app.displayName,
                 version: app.version, buildVersion: app.buildVersion, bundlePath: app.bundlePath,
                 isSystemApplication: app.isSystemApplication, isVerified: app.isVerified,
-                executableName: app.executableName, executablePath: app.executablePath))
+                executableName: app.executableName, executablePath: app.executablePath,
+                iconPath: app.iconPath, iconAssetName: app.iconAssetName))
         }
         return (records, presentation, warnings)
     }

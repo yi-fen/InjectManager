@@ -62,10 +62,15 @@ public struct InventoryApplication: Identifiable, Codable, Hashable, Sendable {
     public let isVerified: Bool
     public let executableName: String?
     public let executablePath: String?
-    public init(bundleIdentifier: String, displayName: String, version: String? = nil, buildVersion: String? = nil, bundlePath: String, isSystemApplication: Bool, isVerified: Bool, executableName: String? = nil, executablePath: String? = nil) {
+    /// A resolved loose icon file inside the bundle. Asset-catalog icons use `iconAssetName`.
+    public let iconPath: String?
+    /// The CFBundleIconName / asset-catalog name used with `Bundle.image(forResource:)`-style lookup.
+    public let iconAssetName: String?
+    public init(bundleIdentifier: String, displayName: String, version: String? = nil, buildVersion: String? = nil, bundlePath: String, isSystemApplication: Bool, isVerified: Bool, executableName: String? = nil, executablePath: String? = nil, iconPath: String? = nil, iconAssetName: String? = nil) {
         self.bundleIdentifier = bundleIdentifier; self.displayName = displayName; self.version = version; self.buildVersion = buildVersion
         self.bundlePath = bundlePath; self.isSystemApplication = isSystemApplication; self.isVerified = isVerified
         self.executableName = executableName; self.executablePath = executablePath
+        self.iconPath = iconPath; self.iconAssetName = iconAssetName
     }
 }
 public struct InventoryPlugin: Identifiable, Codable, Hashable, Sendable {

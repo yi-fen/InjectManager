@@ -1,5 +1,8 @@
 #if canImport(SwiftUI)
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @MainActor
 private final class InventoryPresentationStore: ObservableObject {
@@ -319,8 +322,13 @@ private final class InventoryPresentationStore: ObservableObject {
         plugins = loaded.plugins
         injectionPolicy = try await service.injectionPolicy()
         rebuildIndexes()
-        configurationStatus = "扩展关联已保存；应用列表、插件 Package 关联统计和 APP × Plugin 默认策略已同步。"
-        if let refreshed = plugins.first(where: { $0.identifier == plugin.identifier }) { await deployEffectiveConfiguration(plugin: refreshed) }
+        guard let refreshed = plugins.first(where: { $0.identifier == plugin.identifier }) else { return }
+        if refreshed.ownership == .unknown {
+            configurationStatus = "扩展关联已保存为本地库存关系；Unknown/散装插件未经过 Filter 配对与 E6 部署校验，本次不生成或替换注入配置。"
+        } else {
+            configurationStatus = "扩展关联已保存；应用列表、插件 Package 关联统计和 APP × Plugin 默认策略已同步。"
+            await deployEffectiveConfiguration(plugin: refreshed)
+        }
     }
 }
 
@@ -335,6 +343,7 @@ public struct InjectManagerRootView: View {
     @State private var pendingManagedUpdate: PreparedManagedPackageUpdate?
     @State private var pendingManagedPackageUpdate: ManagedPackageRecord?
     @State private var pendingManagedOperation: InstallJobOperation = .update
+    @State private var pendingLocalDPKGOperation: InstallJobOperation?
     @State private var showManagedInstallConfirmation = false
     @State private var managedInstallConfirmationMessage = ""
     private let inputIntakeService: E1InputIntakeService?
@@ -403,6 +412,11 @@ public struct InjectManagerRootView: View {
                 .tabItem { Label("应用", systemImage: "app.badge") }.tag(0)
             NavigationView { PluginsInventoryPage(store: store, onManagedUpdate: { package, operation in
                 pendingManagedPackageUpdate = package; pendingManagedOperation = operation; isImporting = true
+            }, onRequestLocalDPKG: { operation in
+                pendingTargetBundleID = nil
+                pendingManagedPackageUpdate = nil
+                pendingLocalDPKGOperation = operation
+                isImporting = true
             }) }.tabItem { Label("插件", systemImage: "puzzlepiece.extension") }.tag(1)
             NavigationView { SourcesInventoryPage(store: store, catalog: repositoryCatalog, refreshService: repositoryRefresh,
                 e9CatalogPublisher: e9CatalogPublisher, e9ManagedIdentityReader: e9ManagedIdentityReader,
@@ -418,12 +432,21 @@ public struct InjectManagerRootView: View {
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
+                guard !urls.isEmpty else {
+                    pendingTargetBundleID = nil
+                    pendingManagedPackageUpdate = nil
+                    pendingLocalDPKGOperation = nil
+                    return
+                }
                 let target = pendingTargetBundleID
                 let updatePackage = pendingManagedPackageUpdate
                 let updateOperation = pendingManagedOperation
+                let localDPKGOperation = pendingLocalDPKGOperation
                 pendingManagedPackageUpdate = nil
-                Task { await processInputURLs(urls, target: target, operation: updatePackage == nil ? .install : updateOperation, userConfirmed: updatePackage == nil, managedPackageToUpdate: updatePackage) }
-            case .failure(let error): importMessage = error.localizedDescription; pendingTargetBundleID = nil; pendingManagedPackageUpdate = nil
+                pendingLocalDPKGOperation = nil
+                let operation = updatePackage != nil ? updateOperation : (localDPKGOperation ?? .install)
+                Task { await processInputURLs(urls, target: target, operation: operation, userConfirmed: updatePackage == nil, managedPackageToUpdate: updatePackage) }
+            case .failure(let error): importMessage = error.localizedDescription; pendingTargetBundleID = nil; pendingManagedPackageUpdate = nil; pendingLocalDPKGOperation = nil
             }
         }
         .confirmationDialog("确认安装 Managed Package？", isPresented: $showManagedInstallConfirmation, titleVisibility: .visible) {
@@ -443,6 +466,8 @@ public struct InjectManagerRootView: View {
                     Task {
                         do {
                             let receipt = try await managedPackageWorkflow.install(prepared, jobID: jobID, userConfirmed: true)
+                            await store.load()
+                            await store.refreshReconciliation()
                             importMessage = "Managed Package 安装成功。\nPackage：\(prepared.manifest.managedPackageIdentifier)\nReceipt：\(receipt.receiptIdentifier)\nE8 已在 E6 验证后登记。"
                         } catch { importMessage = error.localizedDescription }
                         pendingManagedInstall = nil; pendingManagedJobID = nil; await store.loadRecentJobs()
@@ -571,7 +596,7 @@ public struct InjectManagerRootView: View {
                             ?? accepted.manifest.files.first?.relativePath ?? ""
                         let stagedDEB = accepted.stagedDirectory.appendingPathComponent(relativePath)
                         let job = try await packageActions.installLocal(evidence: debEvidence, decision: decision,
-                            stagedDEB: stagedDEB, userConfirmed: true)
+                            stagedDEB: stagedDEB, userConfirmed: true, operation: operation)
                         await store.load(); await store.loadRecentJobs()
                         store.setPackageActionStatus("\(debEvidence.packageIdentifier ?? "Local DEB") · local DPKG · \(job.state.rawValue) · Job \(job.id.rawValue)")
                         importMessage = "本地完整 DEB 已交由系统 DPKG 执行。\nPackage：\(debEvidence.packageIdentifier ?? "未知") · \(debEvidence.version ?? "未知")\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)\n\n\(routeLines)"
@@ -767,6 +792,100 @@ public struct InjectManagerRootView: View {
     }
 }
 
+@MainActor
+private enum ApplicationIconCache {
+    static let images = NSCache<NSString, UIImage>()
+}
+
+private struct ApplicationIconView: View {
+    let app: InventoryApplication
+    var size: CGFloat = 38
+    @State private var image: UIImage?
+
+    private var cacheKey: NSString {
+        [app.bundleIdentifier, app.iconPath ?? "", app.iconAssetName ?? "", app.bundlePath].joined(separator: "|") as NSString
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+                        .fill(Color.secondary.opacity(0.14))
+                    Image(systemName: "app")
+                        .font(.system(size: size * 0.42))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .task(id: cacheKey as String) { await loadIcon() }
+    }
+
+    private func loadIcon() async {
+        let key = cacheKey
+        if let cached = ApplicationIconCache.images.object(forKey: key) {
+            image = cached
+            return
+        }
+
+        var loaded: UIImage?
+
+        // LaunchServices/SpringBoard icon lookup is an undocumented runtime SPI. It is the
+        // only system route that can resolve modern compressed app-icon asset catalogs for
+        // other installed bundles. Resolve the IMP dynamically and degrade to file/Bundle.
+        if !Task.isCancelled {
+            loaded = Self.runtimeApplicationIcon(bundleIdentifier: app.bundleIdentifier)
+        }
+
+        if loaded == nil, let iconPath = app.iconPath {
+            let data = await Task.detached(priority: .low) { try? Data(contentsOf: URL(fileURLWithPath: iconPath)) }.value
+            if !Task.isCancelled, let data { loaded = UIImage(data: data) }
+        }
+
+        if loaded == nil, !Task.isCancelled {
+            let bundle = Bundle(path: app.bundlePath)
+            let assetNames = [app.iconAssetName, "AppIcon"].compactMap { $0 }.filter { !$0.isEmpty }
+            for name in assetNames {
+                if let candidate = UIImage(named: name, in: bundle, compatibleWith: nil) {
+                    loaded = candidate
+                    break
+                }
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+        if let loaded {
+            ApplicationIconCache.images.setObject(loaded, forKey: key)
+            image = loaded
+        }
+    }
+
+    private static func runtimeApplicationIcon(bundleIdentifier: String) -> UIImage? {
+        let selector = NSSelectorFromString("_applicationIconImageForBundleIdentifier:format:scale:")
+        guard let method = class_getClassMethod(UIImage.self, selector) else { return nil }
+        let implementation = method_getImplementation(method)
+        typealias IconFunction = @convention(c) (AnyClass, Selector, NSString, Int, CGFloat) -> UIImage?
+        let function = unsafeBitCast(implementation, to: IconFunction.self)
+        let scale = UIScreen.main.scale
+        // Historical callers use format 0; iOS 17-era runtime references use 10 on phone
+        // idiom and 8 on pad. Try known formats without linking a private framework.
+        let formats = UIDevice.current.userInterfaceIdiom == .pad ? [8, 0, 10] : [10, 0, 8]
+        for format in formats {
+            if let image = function(UIImage.self, selector, bundleIdentifier as NSString, format, scale) {
+                return image
+            }
+        }
+        return nil
+    }
+}
+
 private struct ApplicationsInventoryPage: View {
     @ObservedObject var store: InventoryPresentationStore
     let onImport: (String?) -> Void
@@ -791,11 +910,14 @@ private struct ApplicationsInventoryPage: View {
                         NavigationLink {
                             ApplicationInventoryDetail(app: app, store: store, onImport: { onImport(app.bundleIdentifier) })
                         } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack { Text(app.displayName).font(.headline); Spacer(); if app.isSystemApplication { Text("系统").font(.caption2).foregroundColor(.secondary) } }
-                                Text(app.bundleIdentifier).font(.caption).foregroundColor(.secondary).lineLimit(1)
-                                HStack { Text(app.version ?? "版本未知"); Text("·"); if !store.plugins(for: app).isEmpty { Image(systemName: "puzzlepiece.extension").accessibilityLabel("已关联插件") }; Text("关联插件 \(store.plugins(for: app).count)"); Spacer(); Text(app.isVerified ? "已核验" : "待核验") }.font(.caption2).foregroundColor(.secondary)
-                            }.padding(.vertical, 3)
+                            HStack(alignment: .top, spacing: 12) {
+                                ApplicationIconView(app: app, size: 42)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack { Text(app.displayName).font(.headline); Spacer(); if app.isSystemApplication { Text("系统").font(.caption2).foregroundColor(.secondary) } }
+                                    Text(app.bundleIdentifier).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                    HStack { Text(app.version ?? "版本未知"); Text("·"); if !store.plugins(for: app).isEmpty { Image(systemName: "puzzlepiece.extension").accessibilityLabel("已关联插件") }; Text("关联插件 \(store.plugins(for: app).count)"); Spacer(); Text(app.isVerified ? "已核验" : "待核验") }.font(.caption2).foregroundColor(.secondary)
+                                }.padding(.vertical, 3)
+                            }
                         }
                     }
                 }
@@ -815,8 +937,13 @@ private struct ApplicationInventoryDetail: View {
     var body: some View {
         List {
             Section("应用信息") {
-                DetailRow(title: "名称", value: app.displayName)
-                DetailRow(title: "Bundle ID", value: app.bundleIdentifier)
+                HStack(spacing: 12) {
+                    ApplicationIconView(app: app, size: 52)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(app.displayName).font(.headline)
+                        Text(app.bundleIdentifier).font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                    }
+                }.padding(.vertical, 4)
                 DetailRow(title: "版本 / Build", value: "\(app.version ?? "未知") / \(app.buildVersion ?? "未知")")
                 DetailRow(title: "应用类型", value: app.isSystemApplication ? "系统应用" : "用户应用")
                 DetailRow(title: "Bundle 路径", value: app.bundlePath)
@@ -880,6 +1007,7 @@ private struct PackagePluginGroup: Identifiable {
 private struct PluginsInventoryPage: View {
     @ObservedObject var store: InventoryPresentationStore
     let onManagedUpdate: (ManagedPackageRecord, InstallJobOperation) -> Void
+    var onRequestLocalDPKG: (InstallJobOperation) -> Void = { _ in }
     @State private var selectedOwnership = 0
     @State private var query = ""
     private var groups: [PackagePluginGroup] {
@@ -934,7 +1062,17 @@ private struct PluginsInventoryPage: View {
                     ForEach(groups) { group in
                         HStack(spacing: 12) {
                             NavigationLink {
-                                PackagePluginGroupDetail(group: group, store: store, onManagedUpdate: onManagedUpdate)
+                                if group.plugins.count == 1, let onlyPlugin = group.plugins.first {
+                                    PluginInventoryDetail(plugin: onlyPlugin,
+                                                          managedPackage: store.managedPackage(for: onlyPlugin),
+                                                          store: store,
+                                                          onManagedUpdate: onManagedUpdate,
+                                                          onRequestLocalDPKG: onRequestLocalDPKG)
+                                } else {
+                                    PackagePluginGroupDetail(group: group, store: store,
+                                                             onManagedUpdate: onManagedUpdate,
+                                                             onRequestLocalDPKG: onRequestLocalDPKG)
+                                }
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack { Text(group.title).font(.headline); Spacer(); Text(ownershipTitle(group.ownership)).font(.caption2).foregroundColor(.secondary) }
@@ -960,6 +1098,7 @@ private struct PackagePluginGroupDetail: View {
     let group: PackagePluginGroup
     @ObservedObject var store: InventoryPresentationStore
     let onManagedUpdate: (ManagedPackageRecord, InstallJobOperation) -> Void
+    var onRequestLocalDPKG: (InstallJobOperation) -> Void = { _ in }
     private var currentPlugins: [InventoryPlugin] {
         store.plugins.filter { $0.packageGroupIdentifier == group.id }
             .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
@@ -975,7 +1114,7 @@ private struct PackagePluginGroupDetail: View {
             Section("插件") {
                 ForEach(currentPlugins) { plugin in
                     NavigationLink {
-                        PluginInventoryDetail(plugin: plugin, managedPackage: store.managedPackage(for: plugin), store: store, onManagedUpdate: onManagedUpdate)
+                        PluginInventoryDetail(plugin: plugin, managedPackage: store.managedPackage(for: plugin), store: store, onManagedUpdate: onManagedUpdate, onRequestLocalDPKG: onRequestLocalDPKG)
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(plugin.displayName)
@@ -995,11 +1134,32 @@ private struct PluginInventoryDetail: View {
     let managedPackage: ManagedPackageRecord?
     @ObservedObject var store: InventoryPresentationStore
     let onManagedUpdate: (ManagedPackageRecord, InstallJobOperation) -> Void
+    var onRequestLocalDPKG: (InstallJobOperation) -> Void = { _ in }
     @State private var componentsExpanded = false
+    @State private var showingPackageActions = false
     @State private var showingPackageActionConfirmation = false
     private var currentPlugin: InventoryPlugin { store.plugins.first(where: { $0.identifier == plugin.identifier }) ?? plugin }
     private var currentApps: [InventoryApplication] { store.applications(for: currentPlugin) }
     private var detailEvidence: [InventoryBinaryEvidencePresentation] { store.detailBinaryEvidence["plugin:\(currentPlugin.identifier.lowercased())"] ?? [] }
+    private var matchedDPKGPackage: InventoryDPKGPackage? {
+        guard let packageID = currentPlugin.packageIdentifier else { return nil }
+        return store.dpkgPackages.first {
+            $0.packageIdentifier.caseInsensitiveCompare(packageID) == .orderedSame &&
+            ($0.packageDatabaseRoot == currentPlugin.packageDatabaseRoot || currentPlugin.packageDatabaseRoot == nil)
+        }
+    }
+    private var canUninstallPackage: Bool {
+        if currentPlugin.ownership == .injectManager {
+            return managedPackage?.state == .installed
+        }
+        if currentPlugin.ownership == .packageManager, let dpkgPackage = matchedDPKGPackage {
+            return dpkgPackage.currentState == .installed && !dpkgPackage.essential
+        }
+        return false
+    }
+    private var canRequestLocalDPKGAction: Bool {
+        currentPlugin.ownership == .packageManager && matchedDPKGPackage?.currentState == .installed
+    }
     var body: some View {
         List {
             Section("软件包信息") {
@@ -1041,8 +1201,8 @@ private struct PluginInventoryDetail: View {
                 NavigationLink {
                     PluginAssociationManagementView(plugin: currentPlugin, applications: store.applications, store: store)
                 } label: {
-                    Label("添加 / 管理扩展关联", systemImage: "app.badge.plus")
-                }.disabled(currentPlugin.ownership == .unknown)
+                    Label(currentPlugin.ownership == .unknown ? "管理本地扩展关联记录" : "添加 / 管理扩展关联", systemImage: "app.badge.plus")
+                }
                 if currentApps.isEmpty { Text("没有已登记的 APP 关联。").foregroundColor(.secondary) }
                 ForEach(currentApps) { app in
                     VStack(alignment: .leading, spacing: 4) {
@@ -1063,23 +1223,47 @@ private struct PluginInventoryDetail: View {
                         }
                     }.padding(.vertical, 3)
                 }
-                Text("原生关联只读；扩展关联由用户管理。两个页面入口共用 E8 数据。开关变更只更新静态 Filter 配置，不搬动 Dylib、不使用运行时拦截；完全退出目标 APP 后重新启动生效。")
+                Text(currentPlugin.ownership == .unknown
+                     ? "原生关联只读；扩展关联可作为本地 E8 关系草稿保存。Unknown/散装插件缺少完整 Package 与 Filter/E6 部署证据，因此此处不会生成或替换注入配置，也不提供运行时开关。"
+                     : "原生关联只读；扩展关联由用户管理。两个页面入口共用 E8 数据。开关变更只更新静态 Filter 配置，不搬动 Dylib、不使用运行时拦截；完全退出目标 APP 后重新启动生效。")
                     .font(.footnote).foregroundColor(.secondary)
                 Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
             }
             Section("Package 操作") {
-                if currentPlugin.ownership == .injectManager, let managedPackage, managedPackage.state == .installed {
-                    Button("更新 Managed Package") { onManagedUpdate(managedPackage, .update) }
-                    Button("重新安装 Managed Package") { onManagedUpdate(managedPackage, .reinstall) }
+                Button {
+                    showingPackageActions = true
+                } label: {
+                    Label("更新 / 重装 / 卸载", systemImage: "ellipsis.circle")
                 }
-                Button("卸载软件包", role: .destructive) { showingPackageActionConfirmation = true }
-                    .disabled(currentPlugin.ownership == .unknown || (currentPlugin.ownership == .injectManager && managedPackage?.state != .installed) || (currentPlugin.ownership == .packageManager && !store.dpkgPackages.contains(where: { $0.packageIdentifier.caseInsensitiveCompare(currentPlugin.packageIdentifier ?? "") == .orderedSame && $0.currentState == .installed && !$0.essential })))
+                .disabled(!canUninstallPackage && !canRequestLocalDPKGAction && !(currentPlugin.ownership == .injectManager && managedPackage?.state == .installed))
+
+                if currentPlugin.ownership == .unknown {
+                    Text("Unknown/散装组件没有 DPKG 或 Managed 生命周期操作；可在上方维护本地扩展关联记录。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
                 if let status = store.packageActionStatus { Text(status).font(.footnote).foregroundColor(.secondary) }
-                Text("Package 全局开关与 APP × Plugin 应用级开关分别在插件列表和应用页面管理；变更会触发 E5 Filter 合成，并通过共享 Persona99 执行核心部署；不终止运行中的 APP，配置部署成功后目标 APP 下次启动生效。若框架不在受支持范围、Filter 含混合谓词或 Persona99 部署不可用，管理意图与实际部署状态会明确分开，不会假称已生效。Unknown 插件不可管控。") .font(.footnote).foregroundColor(.secondary)
+                Text("Package 全局开关与 APP × Plugin 应用级开关分别在插件列表和应用页面管理；变更会触发 E5 Filter 合成，并通过共享 Persona99 执行核心部署；不终止运行中的 APP，配置部署成功后目标 APP 下次启动生效。若框架不在受支持范围、Filter 含混合谓词或 Persona99 部署不可用，管理意图与实际部署状态会明确分开，不会假称已生效。")
+                    .font(.footnote).foregroundColor(.secondary)
                 Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
             }
         }.navigationTitle("插件详情").navigationBarTitleDisplayMode(.inline)
             .task { await store.loadPluginDetail(currentPlugin) }
+            .confirmationDialog("选择 Package 操作", isPresented: $showingPackageActions, titleVisibility: .visible) {
+                if currentPlugin.ownership == .injectManager, let managedPackage, managedPackage.state == .installed {
+                    Button("更新 Package") { onManagedUpdate(managedPackage, .update) }
+                    Button("重新安装 Package") { onManagedUpdate(managedPackage, .reinstall) }
+                }
+                if canRequestLocalDPKGAction {
+                    Button("选择 DEB 更新") { onRequestLocalDPKG(.update) }
+                    Button("选择 DEB 重装") { onRequestLocalDPKG(.reinstall) }
+                }
+                if canUninstallPackage {
+                    Button("卸载 Package", role: .destructive) { showingPackageActionConfirmation = true }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text(currentPlugin.displayName)
+            }
             .confirmationDialog("确认卸载 \(currentPlugin.displayName)？", isPresented: $showingPackageActionConfirmation, titleVisibility: .visible) {
                 Button("确认卸载", role: .destructive) { Task { await store.uninstall(currentPlugin) } }
                 Button("取消", role: .cancel) {}
@@ -1103,13 +1287,28 @@ private struct PluginAssociationManagementView: View {
             Section("原生关联 · 不可修改") {
                 if plugin.associatedBundleIdentifiers.isEmpty { Text("没有原生关联。").foregroundColor(.secondary) }
                 ForEach(plugin.associatedBundleIdentifiers, id: \.self) { id in
-                    HStack { Image(systemName: "lock.fill").foregroundColor(.secondary); VStack(alignment: .leading, spacing: 3) { Text(applications.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame })?.displayName ?? "未扫描到的 APP"); Text(id).font(.caption).foregroundColor(.secondary) } }
+                    HStack(spacing: 10) {
+                        Image(systemName: "lock.fill").foregroundColor(.secondary)
+                        if let app = applications.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame }) {
+                            ApplicationIconView(app: app, size: 30)
+                        }
+                        VStack(alignment: .leading, spacing: 3) { Text(applications.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame })?.displayName ?? "未扫描到的 APP"); Text(id).font(.caption).foregroundColor(.secondary) }
+                    }
                 }
             }
             Section("扩展关联 · 可管理") {
+                if plugin.ownership == .unknown {
+                    Text("当前为 Unknown/散装组件：提交只保存本地关联记录，不代表 Filter 已扩权或 E6 已部署。")
+                        .font(.footnote).foregroundColor(.orange)
+                }
                 ForEach(candidates) { app in
                     Button { let key = app.bundleIdentifier.lowercased(); if selected.contains(key) { selected.remove(key) } else { selected.insert(key) } } label: {
-                        HStack { Image(systemName: selected.contains(app.bundleIdentifier.lowercased()) ? "checkmark.square.fill" : "square").foregroundColor(.accentColor); VStack(alignment: .leading, spacing: 3) { Text(app.displayName).foregroundColor(.primary); Text(app.bundleIdentifier).font(.caption).foregroundColor(.secondary) }; Spacer() }
+                        HStack(spacing: 10) {
+                            Image(systemName: selected.contains(app.bundleIdentifier.lowercased()) ? "checkmark.square.fill" : "square").foregroundColor(.accentColor)
+                            ApplicationIconView(app: app, size: 30)
+                            VStack(alignment: .leading, spacing: 3) { Text(app.displayName).foregroundColor(.primary); Text(app.bundleIdentifier).font(.caption).foregroundColor(.secondary) }
+                            Spacer()
+                        }
                     }.buttonStyle(.plain)
                 }
                 ForEach(plugin.extendedAssociatedBundleIdentifiers.filter { id in !applications.contains(where: { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame }) }, id: \.self) { id in
@@ -1125,6 +1324,10 @@ private struct PluginAssociationManagementView: View {
                     isSaving = true
                     Task { do { try await store.replaceExtended(selected, plugin: plugin); dismiss() } catch { errorMessage = error.localizedDescription }; isSaving = false }
                 }.frame(maxWidth: .infinity).disabled(isSaving) }
+                Text(plugin.ownership == .unknown
+                     ? "Unknown/散装插件提交后只保存本地 E8 关系，不触发 E5/E6 部署。"
+                     : "扩展关系与原生 Filter 分开存储；当前 E5 仅在原始 Filter 目标范围内收敛，原始白名单外的新增 App 会保留为关联草稿。")
+                    .font(.footnote).foregroundColor(.secondary)
             }
         }
         .navigationTitle("管理关联 APP").navigationBarTitleDisplayMode(.inline)

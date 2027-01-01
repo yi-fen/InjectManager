@@ -49,8 +49,12 @@ public struct PackageActionService: Sendable {
     /// no repository provenance is required, but a sealed complete-DEB record is mandatory.
     @discardableResult
     public func installLocal(evidence: DEBInspectionEvidence, decision: DEBRoutingDecision,
-                             stagedDEB: URL, userConfirmed: Bool) async throws -> InstallJob {
+                             stagedDEB: URL, userConfirmed: Bool,
+                             operation: InstallJobOperation = .install) async throws -> InstallJob {
         try requireConfirmation(userConfirmed)
+        guard [.install, .update, .reinstall].contains(operation) else {
+            throw PackageActionError.routingDecisionRejected
+        }
         guard evidence.integrity == .complete,
               evidence.hasControlArchive, evidence.hasPayloadArchive,
               let packageID = evidence.packageIdentifier, !packageID.isEmpty,
@@ -71,14 +75,28 @@ public struct PackageActionService: Sendable {
               Self.hasValidE1E7Seal(decision) else {
             throw PackageActionError.routingDecisionRejected
         }
-        let job = try await beginRoutedLocal(decision)
+        let beforePackage = try await manager.query(packageIdentifier: packageID)
+        if operation == .update {
+            guard beforePackage.state == .installed, let previousVersion = beforePackage.installedVersion,
+                  DebianVersionComparator().compare(version, previousVersion) == .orderedDescending else {
+                throw PackageActionError.noNewerLocalVersion
+            }
+        } else if operation == .reinstall {
+            // Match the remote reinstall boundary: the package must be installed, but the
+            // selected local DEB is passed to dpkg and verified after execution.
+            guard beforePackage.state == .installed else {
+                throw PackageActionError.localPackageNotHealthy
+            }
+        }
+        let job = try await beginRoutedLocal(decision, operation: operation)
         do {
             let actual = try SHA256Digest.fileHex(at: stagedDEB)
             guard actual.digest.caseInsensitiveCompare(expectedDigest) == .orderedSame,
                   actual.byteCount == evidence.provenance.sourceByteCount else {
                 throw PackageActionError.localDEBEvidenceRejected
             }
-            try await persistIntent(job: job, operation: .install, packageID: packageID, version: version,
+            try await persistIntent(job: job, operation: operation, packageID: packageID, version: version,
+                                    previousVersion: beforePackage.installedVersion,
                                     architecture: evidence.architecture, digest: actual.digest, purge: false, routingDecision: decision)
             _ = try await advanceRoutedJob(job.id)
             try await markIntent(job.id, phase: .executing)
@@ -200,9 +218,9 @@ public struct PackageActionService: Sendable {
         }
         return job
     }
-    private func beginRoutedLocal(_ decision: DEBRoutingDecision) async throws -> InstallJob {
+    private func beginRoutedLocal(_ decision: DEBRoutingDecision, operation: InstallJobOperation) async throws -> InstallJob {
         let id = InstallJobID(decision.jobIdentifier)
-        guard let job = try await jobs.find(id), job.operation == .install,
+        guard let job = try await jobs.find(id), job.operation == operation,
               (job.state == .packageClassified || job.state == .inputIdentified) else {
             throw PackageActionError.installJobMismatch
         }
@@ -298,7 +316,7 @@ public struct PackageActionService: Sendable {
 
 public enum PackageActionError: Error, LocalizedError, Equatable {
     case userConfirmationRequired, identityMismatch, installJobMismatch, routingDecisionRejected
-    case noNewerRemoteVersion, localPackageNotHealthy, packageHeld
+    case noNewerRemoteVersion, noNewerLocalVersion, localPackageNotHealthy, packageHeld
     case architectureMismatch, essentialPackageProtected, inventoryNotAuthoritative, localDEBEvidenceRejected
     case executionNotVerified(String)
     public var errorDescription: String? {
@@ -308,6 +326,7 @@ public enum PackageActionError: Error, LocalizedError, Equatable {
         case .installJobMismatch: return "找不到与路由决策对应、且处于可执行阶段的 InstallJob。"
         case .routingDecisionRejected: return "E1/E7 路由决策不允许此 DPKG 操作，或决策摘要与下载文件不一致。"
         case .noNewerRemoteVersion: return "远端版本并不高于本机版本；更新操作已拒绝。"
+        case .noNewerLocalVersion: return "所选 DEB 版本并不高于本机版本；更新操作已拒绝。若要覆盖同版本，请使用重装。"
         case .localPackageNotHealthy: return "本机 DPKG 状态不是完整安装状态，拒绝执行操作。"
         case .packageHeld: return "该 Package 已被 DPKG Hold，拒绝自动更新。"
         case .architectureMismatch: return "远端与本机 Package 架构不匹配。"

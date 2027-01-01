@@ -150,7 +150,9 @@ public struct InventoryManagementService: Sendable {
         guard let plugin = plugins.first(where: { $0.identifier.caseInsensitiveCompare(pluginIdentifier) == .orderedSame }) else {
             throw InjectionConfigurationError.pluginNotFound(pluginIdentifier)
         }
-        guard plugin.ownership != .unknown else { throw InjectionConfigurationError.unknownPluginNotManageable(pluginIdentifier) }
+        // Relationship metadata may be edited for loose/Unknown components. This does not
+        // make the plugin DPKG/Managed-installed and does not authorize E6 deployment;
+        // the presentation layer must skip Filter synthesis/deployment for Unknown.
         let native = Set(plugin.associatedBundleIdentifiers.map { $0.lowercased() })
         let existing = Set(plugin.extendedAssociatedBundleIdentifiers.map { $0.lowercased() })
         let knownApps = Set(apps.map { $0.bundleIdentifier.lowercased() })

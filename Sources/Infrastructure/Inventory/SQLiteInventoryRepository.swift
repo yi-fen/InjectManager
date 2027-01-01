@@ -47,7 +47,7 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
             bundle_id TEXT PRIMARY KEY COLLATE NOCASE NOT NULL,
             display_name TEXT NOT NULL, version TEXT, build_version TEXT, bundle_path TEXT NOT NULL,
             is_system INTEGER NOT NULL, is_verified INTEGER NOT NULL, updated_at REAL NOT NULL,
-            executable_name TEXT, executable_path TEXT
+            executable_name TEXT, executable_path TEXT, icon_path TEXT, icon_asset_name TEXT
         );
         CREATE TABLE IF NOT EXISTS inventory_plugins (
             plugin_id TEXT PRIMARY KEY NOT NULL, display_name TEXT NOT NULL, package_id TEXT,
@@ -213,6 +213,8 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
         // rows are dropped; legacy associations are copied as native evidence.
         try Self.ensureColumn(handle, table: "inventory_applications", column: "executable_name", declaration: "TEXT")
         try Self.ensureColumn(handle, table: "inventory_applications", column: "executable_path", declaration: "TEXT")
+        try Self.ensureColumn(handle, table: "inventory_applications", column: "icon_path", declaration: "TEXT")
+        try Self.ensureColumn(handle, table: "inventory_applications", column: "icon_asset_name", declaration: "TEXT")
         try Self.ensureColumn(handle, table: "inventory_plugins", column: "author", declaration: "TEXT")
         try Self.ensureColumn(handle, table: "inventory_plugins", column: "maintainer", declaration: "TEXT")
         try Self.ensureColumn(handle, table: "inventory_plugins", column: "source_name", declaration: "TEXT")
@@ -524,13 +526,14 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
         try Self.begin(db)
         do {
             if metadata.isComplete { try Self.exec(db, "DELETE FROM inventory_applications;") }
-            let sql = "INSERT INTO inventory_applications(bundle_id,display_name,version,build_version,bundle_path,is_system,is_verified,updated_at,executable_name,executable_path) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(bundle_id) DO UPDATE SET display_name=excluded.display_name,version=excluded.version,build_version=excluded.build_version,bundle_path=excluded.bundle_path,is_system=excluded.is_system,is_verified=excluded.is_verified,updated_at=excluded.updated_at,executable_name=excluded.executable_name,executable_path=excluded.executable_path;"
+            let sql = "INSERT INTO inventory_applications(bundle_id,display_name,version,build_version,bundle_path,is_system,is_verified,updated_at,executable_name,executable_path,icon_path,icon_asset_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(bundle_id) DO UPDATE SET display_name=excluded.display_name,version=excluded.version,build_version=excluded.build_version,bundle_path=excluded.bundle_path,is_system=excluded.is_system,is_verified=excluded.is_verified,updated_at=excluded.updated_at,executable_name=excluded.executable_name,executable_path=excluded.executable_path,icon_path=excluded.icon_path,icon_asset_name=excluded.icon_asset_name;"
             for app in records {
                 let s = try Self.prepare(db, sql); defer { sqlite3_finalize(s) }
                 Self.bind(app.bundleIdentifier, s, 1); Self.bind(app.displayName, s, 2); Self.bind(app.version, s, 3)
                 Self.bind(app.buildVersion, s, 4); Self.bind(app.bundlePath, s, 5)
                 sqlite3_bind_int(s, 6, app.isSystemApplication ? 1 : 0); sqlite3_bind_int(s, 7, app.isVerified ? 1 : 0)
-                sqlite3_bind_double(s, 8, metadata.scannedAt.timeIntervalSince1970); Self.bind(app.executableName, s, 9); Self.bind(app.executablePath, s, 10); try Self.step(db, s)
+                sqlite3_bind_double(s, 8, metadata.scannedAt.timeIntervalSince1970); Self.bind(app.executableName, s, 9); Self.bind(app.executablePath, s, 10)
+                Self.bind(app.iconPath, s, 11); Self.bind(app.iconAssetName, s, 12); try Self.step(db, s)
             }
             try recordScan(db, metadata: metadata, kind: "applications"); try Self.exec(db, "COMMIT;")
         } catch { try? Self.exec(db, "ROLLBACK;"); throw error }
@@ -1395,13 +1398,14 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
     }
 
     public func applications() async throws -> [InventoryApplication] {
-        let db = try requireDB(); let s = try Self.prepare(db, "SELECT bundle_id,display_name,version,build_version,bundle_path,is_system,is_verified,executable_name,executable_path FROM inventory_applications ORDER BY display_name COLLATE NOCASE;")
+        let db = try requireDB(); let s = try Self.prepare(db, "SELECT bundle_id,display_name,version,build_version,bundle_path,is_system,is_verified,executable_name,executable_path,icon_path,icon_asset_name FROM inventory_applications ORDER BY display_name COLLATE NOCASE;")
         defer { sqlite3_finalize(s) }; var result: [InventoryApplication] = []
         while true { let rc = sqlite3_step(s); if rc == SQLITE_DONE { break }; guard rc == SQLITE_ROW else { throw Self.error(db) }
             result.append(InventoryApplication(bundleIdentifier: Self.text(s, 0) ?? "", displayName: Self.text(s, 1) ?? "",
                 version: Self.text(s, 2), buildVersion: Self.text(s, 3), bundlePath: Self.text(s, 4) ?? "",
                 isSystemApplication: sqlite3_column_int(s, 5) != 0, isVerified: sqlite3_column_int(s, 6) != 0,
-                executableName: Self.text(s, 7), executablePath: Self.text(s, 8)))
+                executableName: Self.text(s, 7), executablePath: Self.text(s, 8),
+                iconPath: Self.text(s, 9), iconAssetName: Self.text(s, 10)))
         }
         return result
     }
