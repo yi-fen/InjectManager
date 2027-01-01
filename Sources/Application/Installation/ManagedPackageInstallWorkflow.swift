@@ -105,9 +105,18 @@ public struct ManagedPackageInstallWorkflow: Sendable {
                 _ = try? await self.jobs.apply(event, to: jobID)
             }
             if let inventory {
-                let report = try await inventory.scanInventory(trigger: .userRefresh)
+                let report: UnifiedInventoryScanReport
+                do {
+                    report = try await inventory.scanInventory(trigger: .userRefresh)
+                } catch {
+                    throw ManagedPackageInstallWorkflowError.postInstallInventoryRefreshFailed(
+                        receiptIdentifier: receipt.receiptIdentifier,
+                        detail: error.localizedDescription)
+                }
                 guard report.isAuthoritative && report.isComplete else {
-                    throw PackageActionError.inventoryNotAuthoritative
+                    throw ManagedPackageInstallWorkflowError.postInstallInventoryRefreshFailed(
+                        receiptIdentifier: receipt.receiptIdentifier,
+                        detail: PackageActionError.inventoryNotAuthoritative.localizedDescription)
                 }
                 _ = try await jobs.apply(.completed, to: jobID)
             }
@@ -126,6 +135,17 @@ public struct ManagedPackageInstallWorkflow: Sendable {
         } catch {
             _ = try? await jobs.apply(.reconciliationRequired(code: "MANAGED_INSTALL_REQUIRES_RECONCILIATION"), to: jobID)
             throw error
+        }
+    }
+}
+
+public enum ManagedPackageInstallWorkflowError: Error, LocalizedError, Sendable {
+    case postInstallInventoryRefreshFailed(receiptIdentifier: String, detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .postInstallInventoryRefreshFailed(receiptIdentifier, detail):
+            return "Managed 文件部署与 E6 回执已完成，但安装后库存刷新失败（Receipt：\(receiptIdentifier)）。请不要重复覆盖安装，先刷新库存或导出诊断；底层错误：\(detail)"
         }
     }
 }

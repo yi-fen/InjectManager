@@ -587,8 +587,29 @@ public enum Persona99WorkerEntrypoint {
             if DispatchTime.now().uptimeNanoseconds >= deadline { _ = kill(-pid, SIGTERM); usleep(250_000); _ = kill(-pid, SIGKILL); _ = waitpid(pid, &status, 0); throw FileMutationError.commandTimedOut("Persona99 Worker 超时。") }
             usleep(5_000)
         }
-        let response = try JSONDecoder().decode(Persona99WorkerResponse.self, from: Data(contentsOf: responseURL))
-        guard response.ok, (status & 0x7f) == 0, ((status >> 8) & 0xff) == 0 else { throw FileMutationError.commandFailed(response.message ?? "Persona99 Worker 执行失败。") }
+        let terminationSignal = status & 0x7f
+        let exitCode = (status >> 8) & 0xff
+        let waitSummary = "exit=\(exitCode), signal=\(terminationSignal), rawStatus=\(status)"
+        let responseData: Data
+        do {
+            responseData = try Data(contentsOf: responseURL)
+        } catch {
+            throw FileMutationError.commandFailed("Persona99 Worker 响应文件不可读（op=\(operation), \(waitSummary), destination=\(destination)）：\(error.localizedDescription)")
+        }
+        guard !responseData.isEmpty else {
+            throw FileMutationError.commandFailed("Persona99 Worker 未写入响应（op=\(operation), \(waitSummary), destination=\(destination)）。")
+        }
+        let response: Persona99WorkerResponse
+        do {
+            response = try JSONDecoder().decode(Persona99WorkerResponse.self, from: responseData)
+        } catch {
+            let textPreview = String(data: responseData.prefix(800), encoding: .utf8)
+                ?? responseData.prefix(128).map { String(format: "%02x", $0) }.joined()
+            throw FileMutationError.commandFailed("Persona99 Worker 响应格式错误（op=\(operation), \(waitSummary), bytes=\(responseData.count), destination=\(destination)）：\(error.localizedDescription)；原始响应：\(textPreview)")
+        }
+        guard response.ok, terminationSignal == 0, exitCode == 0 else {
+            throw FileMutationError.commandFailed(response.message ?? "Persona99 Worker 异常退出（\(waitSummary)）。")
+        }
         return response
     }
     #else

@@ -45,7 +45,24 @@ public struct Persona99E6SystemWriteAdapter: E6IncrementalSystemWritePort, E6Dep
                 }
                 var backupPath: String?
                 var previousDigest: String?
-                if operation.operationKind == .replaceExisting {
+                var adoptExistingUnchanged = false
+                if operation.operationKind == .install {
+                    // Green Path may adopt a plugin that is already present through a native
+                    // association. Exact byte identity makes the first Managed receipt idempotent;
+                    // a different existing file must not be overwritten by an install operation.
+                    if try executor.itemExists(destination) {
+                        if try executor.isSymbolicLink(destination) || executor.directoryExists(destination) {
+                            throw SystemWriteAdapterError.unavailable("安装目标是目录或符号链接，拒绝覆盖：\(destination.path)")
+                        }
+                        let existing = try executor.readData(at: destination)
+                        let existingDigest = SHA256Digest.hex(existing)
+                        guard existingDigest == digest else {
+                            throw SystemWriteAdapterError.unavailable("目标文件已存在且内容不同，请使用更新/重装流程：\(destination.path)")
+                        }
+                        previousDigest = existingDigest
+                        adoptExistingUnchanged = true
+                    }
+                } else if operation.operationKind == .replaceExisting {
                     guard let expectedOld = operation.expectedCurrentSHA256 else {
                         throw SystemWriteAdapterError.unavailable("替换操作缺少 expectedCurrentSHA256。")
                     }
@@ -63,12 +80,14 @@ public struct Persona99E6SystemWriteAdapter: E6IncrementalSystemWritePort, E6Dep
                 try await onProgress(.init(index: index, state: .started, operation: operation,
                                            backupPath: backupPath, previousSHA256: previousDigest))
                 try Task.checkCancellation()
-                switch operation.operationKind {
-                case .install:
-                    try executor.install(payload, at: destination, expectedSHA256: digest)
-                case .replaceExisting:
-                    guard let previousDigest else { throw SystemWriteAdapterError.unavailable("替换前摘要缺失。") }
-                    try executor.replace(payload, at: destination, expectedCurrentSHA256: previousDigest, expectedNewSHA256: digest)
+                if !adoptExistingUnchanged {
+                    switch operation.operationKind {
+                    case .install:
+                        try executor.install(payload, at: destination, expectedSHA256: digest)
+                    case .replaceExisting:
+                        guard let previousDigest else { throw SystemWriteAdapterError.unavailable("替换前摘要缺失。") }
+                        try executor.replace(payload, at: destination, expectedCurrentSHA256: previousDigest, expectedNewSHA256: digest)
+                    }
                 }
                 // Record the mutation before a second independent read-back so a read-back failure
                 // still enters the reverse rollback list.
