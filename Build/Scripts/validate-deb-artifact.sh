@@ -5,8 +5,8 @@ MODE="${2:?missing mode}"
 APP_BINARY="${3:?missing app binary}"
 ENTITLEMENTS="${4:?missing extracted entitlements}"
 PACKAGE_ID="cn.yfen.injectmanager"
-VERSION="0.1.42-142"
-BUILD="142"
+VERSION="0.1.43-143"
+BUILD="143"
 
 for tool in dpkg-deb python3; do command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 10; }; done
 [[ -f "$DEB" && -f "$APP_BINARY" && -f "$ENTITLEMENTS" ]] || { echo 'Missing DEB, app binary, or entitlement plist.' >&2; exit 11; }

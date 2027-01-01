@@ -303,18 +303,30 @@ public enum Persona99WorkerEntrypoint {
 
         private static func openParent(_ rawPath: String) throws -> (Int32, String) {
             guard rawPath.hasPrefix("/"), !rawPath.contains("\0"), !rawPath.contains("//") else { throw WorkerError.invalidPath(rawPath) }
-            let path = DurablePOSIXFile.canonicalSystemPath(rawPath)
+            let path = DurablePOSIXFile.canonicalSystemPath(
+                URL(fileURLWithPath: rawPath).standardizedFileURL.path
+            )
             let parts = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst().map(String.init)
             guard let leaf = parts.last, !leaf.isEmpty, leaf != ".", leaf != "..", !leaf.contains("/") else { throw WorkerError.invalidPath(path) }
-            let directories = parts.dropLast()
-            var fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard fd >= 0 else { throw WorkerError.system("open root", errno) }
-            for component in directories {
-                guard !component.isEmpty, component != ".", component != ".." else { close(fd); throw WorkerError.invalidPath(path) }
-                let next = component.withCString { openat(fd, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
-                if next < 0 { let e = errno; close(fd); throw WorkerError.system("openat directory \(component) in \(path)", e) }
-                close(fd); fd = next
+            let parentComponents = parts.dropLast()
+            let lexicalParent = parentComponents.isEmpty ? "/" : "/" + parentComponents.joined(separator: "/")
+
+            // RootHide places a bootstrap-owned `var` symlink below its randomized jbroot.
+            // The descriptor walker intentionally uses O_NOFOLLOW for the final leaf, but
+            // intermediate OS/bootstrap aliases must be resolved before pinned traversal.
+            let resolvedParent: String
+            if lexicalParent == "/" {
+                resolvedParent = "/"
+            } else {
+                guard let resolvedCString = lexicalParent.withCString({ realpath($0, nil) }) else {
+                    throw WorkerError.system("resolve parent \(lexicalParent) for \(path)", errno)
+                }
+                resolvedParent = String(cString: resolvedCString)
+                free(resolvedCString)
             }
+
+            var fd = open(resolvedParent, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard fd >= 0 else { throw WorkerError.system("open resolved parent \(resolvedParent) for \(path)", errno) }
             return (fd, leaf)
         }
 
