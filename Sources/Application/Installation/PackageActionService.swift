@@ -319,6 +319,7 @@ public enum PackageActionError: Error, LocalizedError, Equatable {
     case noNewerRemoteVersion, noNewerLocalVersion, localPackageNotHealthy, packageHeld
     case architectureMismatch, essentialPackageProtected, inventoryNotAuthoritative, localDEBEvidenceRejected
     case executionNotVerified(String)
+    case looseComponentUnsupported(String)
     public var errorDescription: String? {
         switch self {
         case .userConfirmationRequired: return "Package 操作必须由用户在详情页明确确认。"
@@ -334,6 +335,7 @@ public enum PackageActionError: Error, LocalizedError, Equatable {
         case .inventoryNotAuthoritative: return "操作后本机库存扫描未达到权威状态，任务需要对账。"
         case .localDEBEvidenceRejected: return "本地 DEB 文件与 E1 已封存的完整性、身份或 SHA-256 证据不一致，拒绝交给 DPKG。"
         case .executionNotVerified(let diagnostic): return "E6 执行结果未能验证：\(diagnostic)"
+        case .looseComponentUnsupported(let message): return message
         }
     }
 }
