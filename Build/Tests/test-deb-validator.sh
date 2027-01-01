@@ -48,11 +48,21 @@ CONTROL
   dpkg-deb --build --root-owner-group "$pkgroot" "$TMP/$mode.deb" >/dev/null
   LIPO="$TMP/bin/lipo" "$VALIDATOR" "$TMP/$mode.deb" "$mode" "$appdir/InjectManager" "$ent"
 done
-# Negative contract: wrong architecture must fail closed.
-sed 's/Architecture: iphoneos-arm64e/Architecture: iphoneos-arm64/' "$TMP/roothide/DEBIAN/control" > "$TMP/control.bad"
-cp "$TMP/control.bad" "$TMP/roothide/DEBIAN/control"
-dpkg-deb --build --root-owner-group "$TMP/roothide" "$TMP/wrong-arch.deb" >/dev/null
-if LIPO="$TMP/bin/lipo" "$VALIDATOR" "$TMP/wrong-arch.deb" roothide "$TMP/roothide/Applications/InjectManager.app/InjectManager" "$TMP/entitlements.plist" >/dev/null 2>&1; then
+# Negative contract: wrong architecture must fail closed. Build from a dedicated
+# root so the assertion does not depend on in-place sed behavior or reused build state.
+WRONG="$TMP/wrong-arch-root"
+mkdir -p "$WRONG/DEBIAN" "$WRONG/Applications/InjectManager.app"
+cp "$TMP/fake-macho" "$WRONG/Applications/InjectManager.app/InjectManager"
+cat > "$WRONG/DEBIAN/control" <<'CONTROL'
+Package: cn.yfen.injectmanager
+Version: 0.1.44-144
+Architecture: iphoneos-arm64
+Description: Build144 wrong-architecture validator fixture
+Maintainer: InjectManager Project
+X-InjectManager-Build: 144
+CONTROL
+dpkg-deb --build --root-owner-group "$WRONG" "$TMP/wrong-arch.deb" >/dev/null
+if LIPO="$TMP/bin/lipo" "$VALIDATOR" "$TMP/wrong-arch.deb" roothide "$WRONG/Applications/InjectManager.app/InjectManager" "$TMP/entitlements.plist" >/dev/null 2>&1; then
   echo 'Negative test failed: wrong architecture was accepted.' >&2; exit 1
 fi
 echo 'Build144 DEB validator integration tests passed (2 positive, 1 negative).'
