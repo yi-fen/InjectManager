@@ -17,7 +17,9 @@ private final class InventoryPresentationStore: ObservableObject {
     @Published var isSavingConfiguration = false
     @Published var applicationStatus = "尚未扫描应用"
     @Published var pluginStatus = "尚未扫描插件"
-    @Published var configurationStatus = "注入配置尚未部署"
+    @Published var scanWarnings: [String] = []
+    @Published var inventoryScanComplete = true
+    @Published var configurationStatus = "开关变更会在目标 App 下次启动时生效"
     @Published var lastError: String?
     @Published var userSettings = UserSettings.defaults
     @Published var isSavingSettings = false
@@ -97,9 +99,9 @@ private final class InventoryPresentationStore: ObservableObject {
         do {
             guard let packageActions else { throw PackageActionError.localPackageNotHealthy }
             let job = try await packageActions.uninstall(local: package, userConfirmed: true)
-            packageActionStatus = "DPKG Package 卸载\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
+            packageActionStatus = job.state == .completed ? "软件包已卸载。" : "卸载任务已提交，系统确认完成后会更新列表。"
             await load(); await loadRecentJobs()
-        } catch { packageActionStatus = "DPKG Package 卸载未完成：\(error.localizedDescription)"; await loadRecentJobs() }
+        } catch { packageActionStatus = "卸载未完成：\(error.localizedDescription)"; await loadRecentJobs() }
     }
 
     func uninstall(_ plugin: InventoryPlugin) async {
@@ -108,30 +110,30 @@ private final class InventoryPresentationStore: ObservableObject {
             case .injectManager:
                 guard let managedLifecycleWorkflow, let package = managedPackage(for: plugin) else { throw PackageActionError.localPackageNotHealthy }
                 let job = try await managedLifecycleWorkflow.uninstall(package: package, userConfirmed: true)
-                packageActionStatus = "Managed Package 卸载\(job.state == .completed ? "完成" : "未完成")\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
+                packageActionStatus = job.state == .completed ? "插件包已卸载。" : "卸载任务尚未完成，请稍后刷新查看状态。"
             case .packageManager:
                 guard let package = dpkgPackages.first(where: { $0.packageIdentifier.caseInsensitiveCompare(plugin.packageIdentifier ?? "") == .orderedSame && ($0.architecture == "all" || plugin.architecture == nil || $0.architecture.caseInsensitiveCompare(plugin.architecture ?? "") == .orderedSame) }), let packageActions else { throw PackageActionError.localPackageNotHealthy }
                 let job = try await packageActions.uninstall(local: package, userConfirmed: true)
-                packageActionStatus = "DPKG Package 卸载\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
+                packageActionStatus = job.state == .completed ? "软件包已卸载。" : "卸载任务已提交，系统确认完成后会更新列表。"
             case .unknown:
                 throw PackageActionError.localPackageNotHealthy
             }
             await load()
             await loadRecentJobs()
-        } catch { packageActionStatus = "Package 操作未完成：\(error.localizedDescription)"; await loadRecentJobs() }
+        } catch { packageActionStatus = "操作未完成：\(error.localizedDescription)"; await loadRecentJobs() }
     }
 
     private func deployEffectiveConfiguration(plugin: InventoryPlugin) async {
         guard let configurationDeployment, let configurationStagingDirectory else {
-            configurationStatus = "管理配置已保存；E5/E6 部署入口未注入"
+            configurationStatus = "设置已保存，但当前设备尚未准备好写入配置。"
             return
         }
         do {
-            let (_, receipt) = try await configurationDeployment.prepareAndDeploy(pluginIdentifier: plugin.identifier,
+            _ = try await configurationDeployment.prepareAndDeploy(pluginIdentifier: plugin.identifier,
                 stagingDirectory: configurationStagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true))
-            configurationStatus = "E5 配置已合成；E6 已部署 \(receipt.completedOperationCount) 个配置文件。目标 APP 下次启动生效。"
+            configurationStatus = "已保存。完全退出并重新打开目标 App 后生效。"
         } catch {
-            configurationStatus = "管理配置已保存；E5 配置准备或 E6 部署未完成：\(error.localizedDescription)"
+            configurationStatus = "设置已保存，但配置写入未完成：\(error.localizedDescription)"
             lastError = configurationStatus
         }
     }
@@ -159,10 +161,10 @@ private final class InventoryPresentationStore: ObservableObject {
                 do {
                     if let (_, receipt) = try await configurationDeployment.retryPending(
                         stagingDirectory: configurationStagingDirectory.appendingPathComponent("recovery-\(UUID().uuidString)", isDirectory: true)) {
-                        configurationStatus = "已恢复待部署静态策略：E6 更新 \(receipt.completedOperationCount) 个 Filter；目标 APP 完全退出后重新启动生效。"
+                        configurationStatus = "已恢复此前待生效的设置；完全退出并重新打开目标 App 后生效。"
                     }
                 } catch {
-                    configurationStatus = "存在待部署策略，自动恢复未完成：\(error.localizedDescription)"
+                    configurationStatus = "存在未完成的设置写入，自动恢复未完成：\(error.localizedDescription)"
                 }
             }
         } catch { lastError = "读取库存失败：\(error.localizedDescription)" }
@@ -204,11 +206,11 @@ private final class InventoryPresentationStore: ObservableObject {
         for (identifier, records) in result { detailBinaryEvidence["plugin:\(identifier)"] = records }
     }
     func prepareInjectionAnalysis(_ app: InventoryApplication) async {
-        guard let service else { injectionAnalysisStatus = "BIC 分析服务未配置。"; return }
-        injectionAnalysisStatus = "正在对目标 APP 与关联候选插件执行 BIC 深度分析…"
+        guard let service else { injectionAnalysisStatus = "分析服务未配置。"; return }
+        injectionAnalysisStatus = "正在分析目标 App 与关联插件…"
         let records = await service.prepareInjectionAnalysis(application: app, candidates: plugins(for: app))
         let available = records.reduce(0) { $0 + $1.availableCapabilities.count }
-        injectionAnalysisStatus = "目标分析完成：\(records.count) 个 Mach-O 证据项，\(available) 项能力覆盖。分析结果已写入 BIC；E1 输入流程仍独立执行。"
+        injectionAnalysisStatus = "分析完成：\(records.count) 个文件，\(available) 项能力信息。"
     }
 
     func scanOnSoftwareEntryIfNeeded() async {
@@ -219,7 +221,7 @@ private final class InventoryPresentationStore: ObservableObject {
     func scanInventory(trigger: BinaryIntelligenceScanTrigger = .userRefresh) async {
         guard let service, !isScanningInventory else { return }
         isScanningInventory = true; defer { isScanningInventory = false }
-        let progressText = trigger == .pageEntry ? "正在扫描应用、插件与 DPKG 数据库…" : "正在重新扫描库存…"
+        let progressText = "正在扫描…"
         applicationStatus = progressText
         pluginStatus = progressText
         do {
@@ -227,15 +229,24 @@ private final class InventoryPresentationStore: ObservableObject {
             detailEvidenceGeneration &+= 1
             inventoryBinaryEvidencePresentationByOwner = report.binaryEvidencePresentationByOwner
             detailBinaryEvidence.removeAll()
-            let summary = "统一扫描：APP \(report.applications.count) · 插件 \(report.plugins.count) · DPKG 软件包 \(report.dpkgPackageCount) · Managed 对账 \(report.managedReconciliation.checkedPackageCount) 个"
-            let warningPreview = report.warnings.prefix(2).joined(separator: "；")
-            let warningSuffix = warningPreview.isEmpty ? "" : "\n\(warningPreview)"
-            applicationStatus = summary + (report.isComplete ? " · 完整" : " · 部分结果/需复核") + warningSuffix
-            pluginStatus = summary + " · \(report.warnings.count) 项提示" + warningSuffix
-        } catch { let message = "统一库存扫描失败：\(error.localizedDescription)"; applicationStatus = message; pluginStatus = message; lastError = message }
+            scanWarnings = report.warnings
+            inventoryScanComplete = report.isComplete
+            applicationStatus = "已发现 \(report.applications.count) 个应用、\(report.plugins.count) 个插件、\(report.dpkgPackageCount) 个软件包。"
+            pluginStatus = "已发现 \(report.plugins.count) 个插件。"
+        } catch {
+            scanWarnings = []
+            let message = "扫描失败：\(error.localizedDescription)"
+            applicationStatus = message
+            pluginStatus = message
+            lastError = message
+        }
     }
     var visibleApplications: [InventoryApplication] {
         userSettings.applicationDisplay.showSystemApplications ? applications : applications.filter { !$0.isSystemApplication }
+    }
+    var inventorySummary: String {
+        if isScanningInventory { return "正在扫描…" }
+        return "共 \(applications.count) 个应用 · \(plugins.count) 个插件 · \(dpkgPackages.count) 个软件包"
     }
     func updateSettings(_ mutate: (inout UserSettings) -> Void) async {
         guard let settingsService else { lastError = "设置服务未初始化。"; return }
@@ -274,18 +285,18 @@ private final class InventoryPresentationStore: ObservableObject {
             try await service.setPackageGlobalEnabled(value, pluginIdentifiers: plugins.map(\.identifier))
             injectionPolicy = try await service.injectionPolicy()
             guard let configurationDeployment, let configurationStagingDirectory else {
-                configurationStatus = "Package 策略已保存；静态 Filter/E6 部署入口未注入。"
+                configurationStatus = "总开关已保存，但当前设备尚未准备好写入配置。"
                 return
             }
             do {
-                let (_, receipt) = try await configurationDeployment.prepareAndDeploy(pluginIdentifiers: plugins.map(\.identifier),
+                _ = try await configurationDeployment.prepareAndDeploy(pluginIdentifiers: plugins.map(\.identifier),
                     stagingDirectory: configurationStagingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true))
-                configurationStatus = "Package 静态 Filter 策略已部署：更新 \(receipt.completedOperationCount) 个配置文件；完全退出目标 APP 后重新启动生效。"
+                configurationStatus = "总开关已更新；完全退出并重新打开目标 App 后生效。"
             } catch {
-                configurationStatus = "Package 开关数据已保存，但静态 Filter 部署失败；现有 APP 注入行为尚未改变：\(error.localizedDescription)"
+                configurationStatus = "总开关已保存，但配置写入失败；当前注入行为尚未改变：\(error.localizedDescription)"
                 lastError = configurationStatus
             }
-        } catch { lastError = "保存 Package 全局开关数据失败：\(error.localizedDescription)" }
+        } catch { lastError = "保存总开关失败：\(error.localizedDescription)" }
     }
     func appEnabled(_ plugin: InventoryPlugin, app: InventoryApplication) -> Bool {
         injectionPolicy.effectiveEnabled(pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier)
@@ -297,12 +308,12 @@ private final class InventoryPresentationStore: ObservableObject {
     }
     func appPolicySummary(_ plugin: InventoryPlugin, app: InventoryApplication) -> String {
         if !injectionPolicy.globalEnabled(pluginIdentifier: plugin.identifier) {
-            return "Package 全局关闭 · APP 设置保留但暂不生效"
+            return "总开关关闭，应用设置暂不生效"
         }
         if let override = injectionPolicy.appOverride(pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier) {
-            return override ? "APP 独立开启" : "APP 独立关闭"
+            return override ? "单独开启" : "单独关闭"
         }
-        return "跟随 Package 全局开关"
+        return "跟随总开关"
     }
     func hasAppOverride(_ plugin: InventoryPlugin, app: InventoryApplication) -> Bool { injectionPolicy.appOverride(pluginIdentifier: plugin.identifier, bundleIdentifier: app.bundleIdentifier) != nil }
 
@@ -324,9 +335,9 @@ private final class InventoryPresentationStore: ObservableObject {
         rebuildIndexes()
         guard let refreshed = plugins.first(where: { $0.identifier == plugin.identifier }) else { return }
         if refreshed.ownership == .unknown {
-            configurationStatus = "扩展关联已保存为本地库存关系；Unknown/散装插件未经过 Filter 配对与 E6 部署校验，本次不生成或替换注入配置。"
+            configurationStatus = "扩展关联已保存到本机；当前不会生成或修改注入配置。"
         } else {
-            configurationStatus = "扩展关联已保存；应用列表、插件 Package 关联统计和 APP × Plugin 默认策略已同步。"
+            configurationStatus = "扩展关联已保存，关联列表已同步。"
             await deployEffectiveConfiguration(plugin: refreshed)
         }
     }
@@ -449,7 +460,7 @@ public struct InjectManagerRootView: View {
             case .failure(let error): importMessage = error.localizedDescription; pendingTargetBundleID = nil; pendingManagedPackageUpdate = nil; pendingLocalDPKGOperation = nil
             }
         }
-        .confirmationDialog("确认安装 Managed Package？", isPresented: $showManagedInstallConfirmation, titleVisibility: .visible) {
+        .confirmationDialog("确认安装 Managed 插件包？", isPresented: $showManagedInstallConfirmation, titleVisibility: .visible) {
             Button(pendingManagedUpdate == nil ? "确认安装" : (pendingManagedOperation == .reinstall ? "确认重新安装" : "确认更新")) {
                 if let update = pendingManagedUpdate, let managedPackageLifecycleWorkflow {
                     Task {
@@ -457,18 +468,18 @@ public struct InjectManagerRootView: View {
                             let job = try await managedPackageLifecycleWorkflow.update(package: update.package, newRecord: update.newRecord,
                                 manifest: update.manifest, plan: update.plan, jobID: update.jobID, userConfirmed: true)
                             await store.load(); await store.loadRecentJobs()
-                            store.setPackageActionStatus("Managed Package · \(pendingManagedOperation.rawValue) · \(job.state.rawValue) · Job \(job.id.rawValue)")
-                            importMessage = "Managed Package\(pendingManagedOperation == .reinstall ? " 重新安装" : " 更新")\(job.state == .completed ? "完成" : "未完成")。\nPackage：\(update.package.managedPackageIdentifier)\n任务：\(job.id.rawValue)\n状态：\(job.state.rawValue)"
-                        } catch { store.setPackageActionStatus("Managed Package 操作失败：\(error.localizedDescription)"); importMessage = error.localizedDescription; await store.loadRecentJobs() }
+                            store.setPackageActionStatus(job.state == .completed ? "插件包更新已完成。" : "操作尚未完成，请稍后刷新查看状态。")
+                            importMessage = job.state == .completed ? "插件包更新已完成。" : "操作尚未完成，请稍后在任务记录中查看状态。"
+                        } catch { store.setPackageActionStatus("插件包操作失败：\(error.localizedDescription)"); importMessage = error.localizedDescription; await store.loadRecentJobs() }
                         pendingManagedUpdate = nil; pendingManagedInstall = nil; pendingManagedJobID = nil
                     }
                 } else if let prepared = pendingManagedInstall, let jobID = pendingManagedJobID, let managedPackageWorkflow {
                     Task {
                         do {
-                            let receipt = try await managedPackageWorkflow.install(prepared, jobID: jobID, userConfirmed: true)
+                            _ = try await managedPackageWorkflow.install(prepared, jobID: jobID, userConfirmed: true)
                             await store.load()
                             await store.refreshReconciliation()
-                            importMessage = "Managed Package 安装成功。\nPackage：\(prepared.manifest.managedPackageIdentifier)\nReceipt：\(receipt.receiptIdentifier)\nE8 已在 E6 验证后登记。"
+                            importMessage = "插件包安装成功。"
                         } catch { importMessage = error.localizedDescription }
                         pendingManagedInstall = nil; pendingManagedJobID = nil; await store.loadRecentJobs()
                     }
@@ -478,7 +489,7 @@ public struct InjectManagerRootView: View {
                 if let prepared = pendingManagedInstall {
                     importMessage = "已取消安装确认。\n\(prepared.manifest.managedPackageIdentifier) 尚未写入系统目录。"
                 } else if let update = pendingManagedUpdate {
-                    importMessage = "已取消 Managed Package 更新确认。\n\(update.package.managedPackageIdentifier) 未执行文件替换。"
+                    importMessage = "已取消更新，未修改插件文件。"
                 }
                 if let jobID = pendingManagedJobID, let managedPackageWorkflow { Task { try? await managedPackageWorkflow.cancel(jobID: jobID); await store.loadRecentJobs() } }
                 pendingManagedInstall = nil; pendingManagedUpdate = nil; pendingManagedJobID = nil
@@ -890,22 +901,32 @@ private struct ApplicationsInventoryPage: View {
     @ObservedObject var store: InventoryPresentationStore
     let onImport: (String?) -> Void
     @State private var query = ""
+    @State private var onlyAssociated = false
     private var filteredApplications: [InventoryApplication] {
-        guard !query.isEmpty else { return store.visibleApplications }
-        return store.visibleApplications.filter { $0.displayName.localizedCaseInsensitiveContains(query) || $0.bundleIdentifier.localizedCaseInsensitiveContains(query) }
+        store.visibleApplications.filter { app in
+            if onlyAssociated, store.plugins(for: app).isEmpty { return false }
+            guard !query.isEmpty else { return true }
+            return app.displayName.localizedCaseInsensitiveContains(query) || app.bundleIdentifier.localizedCaseInsensitiveContains(query)
+        }
     }
     var body: some View {
         List {
             InventorySearchField(text: $query, prompt: "搜索应用")
             Section {
                 HStack { Label("应用库存", systemImage: "app.badge"); Spacer(); Text("\(store.applications.count)").font(.title3.monospacedDigit()) }
-                Text(store.applicationStatus).font(.footnote).foregroundColor(.secondary)
-                Button { Task { await store.scanInventory() } } label: { Label(store.isScanningInventory ? "扫描中" : "扫描全部库存", systemImage: "arrow.clockwise") }.disabled(store.isScanningInventory)
+                Text(store.inventorySummary).font(.footnote).foregroundColor(.secondary)
+                if !store.inventoryScanComplete || !store.scanWarnings.isEmpty {
+                    DisclosureGroup("部分目录未能读取（\(store.scanWarnings.count)）") {
+                        ForEach(Array(store.scanWarnings.enumerated()), id: \.offset) { _, warning in
+                            Text(warning).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
+                        }
+                    }.font(.footnote)
+                }
             }
             if filteredApplications.isEmpty {
-                Text(query.isEmpty ? "尚无应用库存。请先执行统一库存扫描。" : "没有匹配的应用。") .foregroundColor(.secondary)
+                Text(onlyAssociated ? "当前没有关联插件的应用。" : (query.isEmpty ? "暂无应用。" : "没有匹配的应用。")).foregroundColor(.secondary)
             } else {
-                Section("已发现应用") {
+                Section(onlyAssociated ? "有关联插件的应用" : "已发现应用") {
                     ForEach(filteredApplications) { app in
                         NavigationLink {
                             ApplicationInventoryDetail(app: app, store: store, onImport: { onImport(app.bundleIdentifier) })
@@ -923,7 +944,13 @@ private struct ApplicationsInventoryPage: View {
                 }
             }
         }.listStyle(.insetGrouped).navigationTitle("应用")
-            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { Task { await store.scanInventory() } } label: { Image(systemName: "arrow.clockwise") }.disabled(store.isScanningInventory) } }
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { onlyAssociated.toggle() } label: { Text(onlyAssociated ? "有关联插件 APP" : "全部").font(.subheadline) }
+                        .accessibilityLabel("切换应用筛选")
+                    Button { Task { await store.scanInventory() } } label: { Image(systemName: "arrow.clockwise") }.disabled(store.isScanningInventory)
+                }
+            }
             .refreshable { await store.scanInventory() }
     }
 }
@@ -933,7 +960,6 @@ private struct ApplicationInventoryDetail: View {
     @ObservedObject var store: InventoryPresentationStore
     let onImport: () -> Void
     private var currentPlugins: [InventoryPlugin] { store.plugins(for: app) }
-    private var detailEvidence: [InventoryBinaryEvidencePresentation] { store.detailBinaryEvidence["app:\(app.bundleIdentifier.lowercased())"] ?? [] }
     var body: some View {
         List {
             Section("应用信息") {
@@ -948,52 +974,46 @@ private struct ApplicationInventoryDetail: View {
                 DetailRow(title: "应用类型", value: app.isSystemApplication ? "系统应用" : "用户应用")
                 DetailRow(title: "Bundle 路径", value: app.bundlePath)
             }
-            Section("二进制库存证据 · Binary Intelligence Core") {
-                DetailRow(title: "已分析 Mach-O 镜像", value: "\(detailEvidence.count)")
-                DetailRow(title: "Objective-C Section 证据", value: "\(detailEvidence.filter { $0.hasObjectiveCSectionEvidence }.count)")
-                ForEach(detailEvidence, id: \.relativePath) { evidence in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(evidence.relativePath).font(.caption).textSelection(.enabled)
-                        Text("\(evidence.architectures.joined(separator: ", ")) · \(evidence.sliceCount) Slice · \(evidence.dependencies.count) 依赖 · ObjC Section \(evidence.hasObjectiveCSectionEvidence ? "有" : "无")")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
+            Section {
+                Button { onImport() } label: { Label("注入", systemImage: "square.and.arrow.down") }
+                DisclosureGroup("可执行文件信息") {
+                    DetailRow(title: "名称", value: app.executableName ?? "未声明")
+                    DetailRow(title: "路径", value: app.executablePath ?? "文件不存在或未能核验")
+                }.font(.footnote)
+            }
+            Section("关联插件开关") {
+                if currentPlugins.isEmpty {
+                    Text("当前没有关联插件，可注入插件或添加扩展关联后，可在此进行开关管理。")
+                        .font(.footnote).foregroundColor(.secondary)
                 }
-                Text("此处为库存扫描阶段的 Mach-O 结构与 Objective-C Section 证据，不代表 E4 深度 APP 分析已完成。")
-                    .font(.footnote).foregroundColor(.secondary)
-            }
-            Section("注入入口") {
-                DetailRow(title: "主可执行文件", value: app.executableName ?? "Info.plist 未声明")
-                DetailRow(title: "可执行文件路径", value: app.executablePath ?? "文件不存在或未能核验")
-                Button { Task { await store.prepareInjectionAnalysis(app); onImport() } } label: { Label("注入插件 · 选择文件", systemImage: "doc.badge.plus") }
-                if let status = store.injectionAnalysisStatus { Text(status).font(.footnote).foregroundColor(.secondary) }
-                Text("所选 APP 的 Bundle ID 作为建议目标传给 E1；不会强制把完整 DEB 绑定到单一 APP。") .font(.footnote).foregroundColor(.secondary)
-            }
-            Section("应用级注入开关 · 按插件") {
-                if currentPlugins.isEmpty { Text("当前没有关联插件。添加插件关联后，可在此管理 APP × 插件开关。").font(.footnote).foregroundColor(.secondary) }
                 ForEach(currentPlugins) { plugin in
                     VStack(alignment: .leading, spacing: 5) {
-                        Toggle("允许此插件注入此应用", isOn: Binding(get: { store.appPreferenceEnabled(plugin, app: app) }, set: { value in Task { await store.setAppOverride(value, plugin: plugin, app: app) } }))
-                            .disabled(plugin.ownership == .unknown || store.isSavingConfiguration)
-                        HStack { Text(plugin.displayName).font(.caption); Spacer(); Text(store.appPolicySummary(plugin, app: app)).font(.caption2).foregroundColor(.secondary) }
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(plugin.displayName).font(.subheadline)
+                                Text(plugin.ownership == .unknown ? "本地扫描组件" : (plugin.packageIdentifier ?? plugin.identifier))
+                                    .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                Text(plugin.associatedBundleIdentifiers.contains { $0.caseInsensitiveCompare(app.bundleIdentifier) == .orderedSame } ? "原生关联" : "扩展关联")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Toggle("允许注入", isOn: Binding(get: { store.appPreferenceEnabled(plugin, app: app) }, set: { value in Task { await store.setAppOverride(value, plugin: plugin, app: app) } }))
+                                .labelsHidden()
+                                .disabled(plugin.ownership == .unknown || store.isSavingConfiguration)
+                        }
+                        Text(store.appPolicySummary(plugin, app: app)).font(.caption2).foregroundColor(.secondary)
                         if store.hasAppOverride(plugin, app: app) {
-                            Button("恢复跟随插件全局开关") { Task { await store.setAppOverride(nil, plugin: plugin, app: app) } }.font(.caption)
+                            Button("恢复跟随总开关") { Task { await store.setAppOverride(nil, plugin: plugin, app: app) } }.font(.caption)
                         }
                     }.padding(.vertical, 3)
                 }
-                Text("开关会触发 E5 Filter 配置准备，并通过共享 Persona99 执行核心部署；不会终止运行中的 APP。当前仅对文档证据充分的 Bundles-only Filter Schema 启用静态合成；目标设备上的实际 Loader 行为仍需真机验收。")
-                    .font(.footnote).foregroundColor(.secondary)
+                if !currentPlugins.isEmpty {
+                    Text("完全退出并重新打开 App 后生效；不会强制关闭正在运行的 App。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
                 Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
             }
-            Section("关联插件 · \(currentPlugins.count)") {
-                ForEach(currentPlugins) { plugin in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(plugin.displayName); Text(plugin.identifier).font(.caption).foregroundColor(.secondary)
-                        Text(plugin.associatedBundleIdentifiers.contains { $0.caseInsensitiveCompare(app.bundleIdentifier) == .orderedSame } ? "原生关联" : "扩展关联").font(.caption2).foregroundColor(.secondary)
-                    }
-                }
-            }
         }.navigationTitle("应用详情").navigationBarTitleDisplayMode(.inline)
-            .task { await store.loadApplicationDetail(app) }
     }
 }
 
@@ -1005,18 +1025,14 @@ private struct PackagePluginGroup: Identifiable {
 }
 
 private struct PluginsInventoryPage: View {
+    private enum Filter { case all, managed }
     @ObservedObject var store: InventoryPresentationStore
     let onManagedUpdate: (ManagedPackageRecord, InstallJobOperation) -> Void
     var onRequestLocalDPKG: (InstallJobOperation) -> Void = { _ in }
-    @State private var selectedOwnership = 0
+    @State private var filter: Filter = .all
     @State private var query = ""
     private var groups: [PackagePluginGroup] {
-        let scoped: [InventoryPlugin]
-        switch selectedOwnership {
-        case 0: scoped = store.plugins.filter { $0.ownership == .packageManager }
-        case 1: scoped = store.plugins.filter { $0.ownership == .injectManager }
-        default: scoped = store.plugins.filter { $0.ownership == .unknown }
-        }
+        let scoped = filter == .managed ? store.plugins.filter { $0.ownership == .injectManager } : store.plugins
         let grouped = Dictionary(grouping: scoped, by: \.packageGroupIdentifier)
         return grouped.map { key, values in
             let ordered = values.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
@@ -1043,22 +1059,43 @@ private struct PluginsInventoryPage: View {
             query.isEmpty || group.title.localizedCaseInsensitiveContains(query) || group.id.localizedCaseInsensitiveContains(query) || group.plugins.contains { $0.identifier.localizedCaseInsensitiveContains(query) }
         }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
+    private func associatedApps(for group: PackagePluginGroup) -> [InventoryApplication] {
+        let ids = Set(group.plugins.flatMap { plugin in store.applications(for: plugin).map(\.bundleIdentifier.lowercased()) })
+        return ids.compactMap { id in store.applications.first { $0.bundleIdentifier.lowercased() == id } }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+    private func componentSummary(ownership: InventoryOwnership, pluginCount: Int, componentCount: Int) -> String {
+        switch ownership {
+        case .packageManager:
+            return pluginCount > 1 ? "DPKG 软件包 · \(pluginCount) 个插件 · \(componentCount) 个组件" : "DPKG 软件包 · \(componentCount) 个组件"
+        case .injectManager:
+            return pluginCount > 1 ? "Managed 软件包 · \(pluginCount) 个插件 · \(componentCount) 个组件" : "Managed 软件包 · \(componentCount) 个组件"
+        case .unknown:
+            return "本地组件 · \(componentCount) 个文件"
+        }
+    }
+    private func targetAppSummary(_ apps: [InventoryApplication]) -> String {
+        guard let first = apps.first else { return "" }
+        if apps.count == 1 { return first.displayName }
+        return "\(first.displayName) 等 \(apps.count) 个 APP"
+    }
     var body: some View {
         List {
-            InventorySearchField(text: $query, prompt: "搜索插件")
+            InventorySearchField(text: $query, prompt: "搜索插件名称或标识")
             Section {
                 HStack { Label("插件库存", systemImage: "puzzlepiece.extension"); Spacer(); Text("\(store.plugins.count)").font(.title3.monospacedDigit()) }
-                Text(store.pluginStatus).font(.footnote).foregroundColor(.secondary)
-                Button { Task { await store.scanInventory() } } label: { Label(store.isScanningInventory ? "扫描中" : "扫描全部库存", systemImage: "arrow.clockwise") }.disabled(store.isScanningInventory)
-                Picker("管理归属", selection: $selectedOwnership) {
-                    Text("DPKG · \(store.plugins.filter { $0.ownership == .packageManager }.count)").tag(0)
-                    Text("Managed · \(store.plugins.filter { $0.ownership == .injectManager }.count)").tag(1)
-                    Text("Unknown · \(store.plugins.filter { $0.ownership == .unknown }.count)").tag(2)
-                }.pickerStyle(.segmented)
+                Text(store.isScanningInventory ? "正在扫描…" : "共 \(store.plugins.count) 个插件").font(.footnote).foregroundColor(.secondary)
+                if !store.inventoryScanComplete || !store.scanWarnings.isEmpty {
+                    DisclosureGroup("部分目录未能读取（\(store.scanWarnings.count)）") {
+                        ForEach(Array(store.scanWarnings.enumerated()), id: \.offset) { _, warning in
+                            Text(warning).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
+                        }
+                    }.font(.footnote)
+                }
             }
-            if groups.isEmpty { Text("此归属分类下没有插件 Package。").foregroundColor(.secondary) }
+            if groups.isEmpty { Text(filter == .managed ? "暂无 Managed 插件。" : "没有匹配的插件。").foregroundColor(.secondary) }
             else {
-                Section(selectedOwnership == 0 ? "DPKG Package" : selectedOwnership == 1 ? "Managed Package" : "Unknown Package · 不可管控") {
+                Section("已发现插件") {
                     ForEach(groups) { group in
                         HStack(spacing: 12) {
                             NavigationLink {
@@ -1074,22 +1111,55 @@ private struct PluginsInventoryPage: View {
                                                              onRequestLocalDPKG: onRequestLocalDPKG)
                                 }
                             } label: {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack { Text(group.title).font(.headline); Spacer(); Text(ownershipTitle(group.ownership)).font(.caption2).foregroundColor(.secondary) }
-                                    Text(group.plugins.first?.managedPackageIdentifier ?? group.plugins.first?.packageIdentifier ?? group.id).font(.caption).foregroundColor(.secondary).lineLimit(1)
-                                    Text("\(group.plugins.count) 个插件 · \(group.plugins.reduce(0) { $0 + $1.components.count }) 个组件 · 关联 APP \(Set(group.plugins.flatMap { $0.associatedBundleIdentifiers + $0.extendedAssociatedBundleIdentifiers }).count)").font(.caption2).foregroundColor(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Text(group.title).font(.body.weight(.semibold)).lineLimit(1)
+                                        Spacer(minLength: 8)
+                                        if group.ownership != .unknown {
+                                            let enabled = store.packageGlobalEnabled(group.plugins)
+                                            Text(enabled ? "已开启" : "已停用")
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundColor(enabled ? .green : .secondary)
+                                        }
+                                    }
+                                    if group.ownership == .unknown {
+                                        Text("本地扫描组件").font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                    } else {
+                                        Text(group.plugins.first?.managedPackageIdentifier ?? group.plugins.first?.packageIdentifier ?? group.id)
+                                            .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                    }
+                                    let componentCount = group.plugins.reduce(0) { $0 + $1.components.count }
+                                    Text(componentSummary(ownership: group.ownership, pluginCount: group.plugins.count, componentCount: componentCount))
+                                        .font(.caption2).foregroundColor(.secondary)
+                                    let apps = associatedApps(for: group)
+                                    if apps.isEmpty {
+                                        Text("尚无已发现的目标 APP").font(.caption2).foregroundColor(.secondary)
+                                    } else {
+                                        HStack(spacing: 6) {
+                                            HStack(spacing: -6) {
+                                                ForEach(Array(apps.prefix(3))) { app in
+                                                    ApplicationIconView(app: app, size: 18)
+                                                        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                                                }
+                                            }
+                                            Text(targetAppSummary(apps))
+                                                .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                        }
+                                    }
                                 }.padding(.vertical, 3)
                             }
-                            Toggle("Package 全局启用", isOn: Binding(
-                                get: { store.packageGlobalEnabled(group.plugins) },
-                                set: { value in Task { await store.setPackageGlobal(value, plugins: group.plugins) } }
-                            )).labelsHidden().disabled(group.ownership == .unknown || store.isSavingConfiguration)
                         }
                     }
                 }
             }
         }.listStyle(.insetGrouped).navigationTitle("插件")
-            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { Task { await store.scanInventory() } } label: { Image(systemName: "arrow.clockwise") }.disabled(store.isScanningInventory) } }
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { filter = filter == .all ? .managed : .all } label: { Text(filter == .all ? "全部" : "Managed").font(.subheadline) }
+                        .accessibilityLabel("切换插件分类")
+                    Button { Task { await store.scanInventory() } } label: { Image(systemName: "arrow.clockwise") }.disabled(store.isScanningInventory)
+                }
+            }
             .refreshable { await store.scanInventory() }
     }
 }
@@ -1105,8 +1175,8 @@ private struct PackagePluginGroupDetail: View {
     }
     var body: some View {
         List {
-            Section("Package 信息") {
-                DetailRow(title: "Package", value: group.title)
+            Section("软件包信息") {
+                DetailRow(title: "软件包名称", value: group.title)
                 DetailRow(title: "管理归属", value: ownershipTitle(group.ownership))
                 DetailRow(title: "包含插件", value: "\(currentPlugins.count)")
                 DetailRow(title: "组件总数", value: "\(currentPlugins.reduce(0) { $0 + $1.components.count })")
@@ -1118,14 +1188,14 @@ private struct PackagePluginGroupDetail: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(plugin.displayName)
-                            Text(plugin.identifier).font(.caption).foregroundColor(.secondary)
-                            Text("\(plugin.components.count) 个组件 · 关联 APP \(store.applications(for: plugin).count) · BIC 镜像 \(store.inventoryBinaryEvidencePresentationByOwner["plugin:\(plugin.identifier.lowercased())"]?.count ?? store.detailBinaryEvidence["plugin:\(plugin.identifier.lowercased())"]?.count ?? 0)").font(.caption2).foregroundColor(.secondary)
+                            Text(plugin.ownership == .unknown ? "本地扫描组件" : (plugin.packageIdentifier ?? plugin.identifier))
+                                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                            Text("\(plugin.components.count) 个组件 · 关联 App \(store.applications(for: plugin).count)").font(.caption2).foregroundColor(.secondary)
                         }
                     }
                 }
             }
-        }.navigationTitle("Package 详情").navigationBarTitleDisplayMode(.inline)
-            .task { await store.loadPackageDetail(currentPlugins) }
+        }.navigationTitle("软件包详情").navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -1140,12 +1210,14 @@ private struct PluginInventoryDetail: View {
     @State private var showingPackageActionConfirmation = false
     private var currentPlugin: InventoryPlugin { store.plugins.first(where: { $0.identifier == plugin.identifier }) ?? plugin }
     private var currentApps: [InventoryApplication] { store.applications(for: currentPlugin) }
-    private var detailEvidence: [InventoryBinaryEvidencePresentation] { store.detailBinaryEvidence["plugin:\(currentPlugin.identifier.lowercased())"] ?? [] }
     private var matchedDPKGPackage: InventoryDPKGPackage? {
         guard let packageID = currentPlugin.packageIdentifier else { return nil }
-        return store.dpkgPackages.first {
-            $0.packageIdentifier.caseInsensitiveCompare(packageID) == .orderedSame &&
-            ($0.packageDatabaseRoot == currentPlugin.packageDatabaseRoot || currentPlugin.packageDatabaseRoot == nil)
+        return store.dpkgPackages.first { record in
+            record.packageIdentifier.caseInsensitiveCompare(packageID) == .orderedSame &&
+            (currentPlugin.packageDatabaseRoot == nil ||
+             record.packageDatabaseRoot.caseInsensitiveCompare(currentPlugin.packageDatabaseRoot ?? "") == .orderedSame) &&
+            (record.architecture == "all" || currentPlugin.architecture == nil ||
+             record.architecture.caseInsensitiveCompare(currentPlugin.architecture ?? "") == .orderedSame)
         }
     }
     private var canUninstallPackage: Bool {
@@ -1165,22 +1237,23 @@ private struct PluginInventoryDetail: View {
             Section("软件包信息") {
                 DetailRow(title: "插件名称", value: currentPlugin.displayName)
                 DetailRow(title: "软件包 ID", value: currentPlugin.managedPackageIdentifier ?? currentPlugin.packageIdentifier ?? "归属待确认")
+                if currentPlugin.ownership == .packageManager, let status = currentPlugin.packageStatus, !status.isEmpty {
+                    DetailRow(title: "DPKG 状态", value: status)
+                }
+                if let maintainer = currentPlugin.maintainer ?? managedPackage?.maintainer, !maintainer.isEmpty {
+                    DetailRow(title: "维护者", value: maintainer)
+                }
                 DetailRow(title: "版本 · 架构 · 作者", value: "\(currentPlugin.version ?? managedPackage?.version ?? "未知") · \(currentPlugin.architecture ?? managedPackage?.architecture ?? "未知") · \(currentPlugin.author ?? managedPackage?.author ?? "未知")")
                 DetailRow(title: "管理归属", value: ownershipTitle(currentPlugin.ownership))
-                if let managedPackage { DetailRow(title: "原始来源", value: managedPackage.originalFileName ?? "未记录"); DetailRow(title: "Receipt", value: managedPackage.receiptIdentifier) }
-            }
-            Section("二进制库存证据 · Binary Intelligence Core") {
-                DetailRow(title: "已分析 Mach-O 镜像", value: "\(detailEvidence.count)")
-                DetailRow(title: "Objective-C Section 证据", value: "\(detailEvidence.filter { $0.hasObjectiveCSectionEvidence }.count)")
-                ForEach(detailEvidence, id: \.relativePath) { evidence in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(evidence.relativePath).font(.caption).textSelection(.enabled)
-                        Text("\(evidence.architectures.joined(separator: ", ")) · \(evidence.sliceCount) Slice · \(evidence.dependencies.count) 依赖 · ObjC Section \(evidence.hasObjectiveCSectionEvidence ? "有" : "无")")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
+                if let source = managedPackage?.originalFileName, !source.isEmpty {
+                    DetailRow(title: "来源文件", value: source)
                 }
-                Text("此处为库存扫描阶段的基础证据，不代表 E3 插件切片深度分析已完成。")
-                    .font(.footnote).foregroundColor(.secondary)
+                if managedPackage?.receiptIdentifier != nil || currentPlugin.packageDatabaseRoot != nil {
+                    DisclosureGroup("高级信息") {
+                        if let receipt = managedPackage?.receiptIdentifier { DetailRow(title: "Receipt", value: receipt) }
+                        if let root = currentPlugin.packageDatabaseRoot { DetailRow(title: "软件包数据库", value: root) }
+                    }.font(.footnote)
+                }
             }
             Section {
                 DisclosureGroup(isExpanded: $componentsExpanded) {
@@ -1189,47 +1262,55 @@ private struct PluginInventoryDetail: View {
                     }
                 } label: { Text("组件信息 · \(currentPlugin.components.count)") }
             }
-            Section("注入策略 · Package + APP 双层开关") {
+            Section("总开关") {
                 let packagePlugins = store.packagePlugins(for: currentPlugin)
-                Toggle("Package 全局启用", isOn: Binding(
+                Toggle("启用此插件包", isOn: Binding(
                     get: { store.packageGlobalEnabled(packagePlugins) },
                     set: { value in Task { await store.setPackageGlobal(value, plugins: packagePlugins) } }
                 ))
                 .disabled(currentPlugin.ownership == .unknown || store.isSavingConfiguration || packagePlugins.isEmpty)
-                Text("此开关作用于所属 Package 的全部 Plugin，不是单个 Plugin 开关。关闭后 APP 级开启也不能绕过 Package 总闸。")
+                Text("作用于整个插件包。关闭后，各 App 的单独设置会保留但暂不生效。")
                     .font(.footnote).foregroundColor(.secondary)
+            }
+            Section("关联 App 开关") {
                 NavigationLink {
                     PluginAssociationManagementView(plugin: currentPlugin, applications: store.applications, store: store)
                 } label: {
-                    Label(currentPlugin.ownership == .unknown ? "管理本地扩展关联记录" : "添加 / 管理扩展关联", systemImage: "app.badge.plus")
+                    Text("管理扩展关联")
                 }
-                if currentApps.isEmpty { Text("没有已登记的 APP 关联。").foregroundColor(.secondary) }
+                if currentApps.isEmpty {
+                    Text("当前没有关联 App。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
                 ForEach(currentApps) { app in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Toggle("允许注入 · \(app.displayName)", isOn: Binding(
-                            get: { store.appPreferenceEnabled(currentPlugin, app: app) },
-                            set: { value in Task { await store.setAppOverride(value, plugin: currentPlugin, app: app) } }
-                        )).disabled(currentPlugin.ownership == .unknown || store.isSavingConfiguration)
-                        HStack {
-                            Text(app.bundleIdentifier).font(.caption2).foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            ApplicationIconView(app: app, size: 32)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.displayName).font(.subheadline)
+                                Text(app.bundleIdentifier).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                Text(store.appPolicySummary(currentPlugin, app: app)).font(.caption2).foregroundColor(.secondary)
+                            }
                             Spacer()
-                            Text(store.appPolicySummary(currentPlugin, app: app))
-                                .font(.caption2).foregroundColor(.secondary)
+                            Toggle("允许注入", isOn: Binding(
+                                get: { store.appPreferenceEnabled(currentPlugin, app: app) },
+                                set: { value in Task { await store.setAppOverride(value, plugin: currentPlugin, app: app) } }
+                            )).labelsHidden().disabled(currentPlugin.ownership == .unknown || store.isSavingConfiguration)
                         }
                         if store.hasAppOverride(currentPlugin, app: app) {
-                            Button("恢复跟随 Package 全局开关") {
+                            Button("恢复跟随总开关") {
                                 Task { await store.setAppOverride(nil, plugin: currentPlugin, app: app) }
                             }.font(.caption)
                         }
                     }.padding(.vertical, 3)
                 }
                 Text(currentPlugin.ownership == .unknown
-                     ? "原生关联只读；扩展关联可作为本地 E8 关系草稿保存。Unknown/散装插件缺少完整 Package 与 Filter/E6 部署证据，因此此处不会生成或替换注入配置，也不提供运行时开关。"
-                     : "原生关联只读；扩展关联由用户管理。两个页面入口共用 E8 数据。开关变更只更新静态 Filter 配置，不搬动 Dylib、不使用运行时拦截；完全退出目标 APP 后重新启动生效。")
+                     ? "可维护扩展关联记录；当前暂不支持开关和配置写入。"
+                     : "完全退出并重新打开目标 App 后生效，不会强制关闭正在运行的 App。")
                     .font(.footnote).foregroundColor(.secondary)
                 Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
             }
-            Section("Package 操作") {
+            Section("包操作") {
                 Button {
                     showingPackageActions = true
                 } label: {
@@ -1238,27 +1319,23 @@ private struct PluginInventoryDetail: View {
                 .disabled(!canUninstallPackage && !canRequestLocalDPKGAction && !(currentPlugin.ownership == .injectManager && managedPackage?.state == .installed))
 
                 if currentPlugin.ownership == .unknown {
-                    Text("Unknown/散装组件没有 DPKG 或 Managed 生命周期操作；可在上方维护本地扩展关联记录。")
+                    Text("散装组件暂不支持更新、重装或卸载；可维护本地关联记录。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 if let status = store.packageActionStatus { Text(status).font(.footnote).foregroundColor(.secondary) }
-                Text("Package 全局开关与 APP × Plugin 应用级开关分别在插件列表和应用页面管理；变更会触发 E5 Filter 合成，并通过共享 Persona99 执行核心部署；不终止运行中的 APP，配置部署成功后目标 APP 下次启动生效。若框架不在受支持范围、Filter 含混合谓词或 Persona99 部署不可用，管理意图与实际部署状态会明确分开，不会假称已生效。")
-                    .font(.footnote).foregroundColor(.secondary)
-                Text(store.configurationStatus).font(.footnote).foregroundColor(.secondary)
             }
         }.navigationTitle("插件详情").navigationBarTitleDisplayMode(.inline)
-            .task { await store.loadPluginDetail(currentPlugin) }
-            .confirmationDialog("选择 Package 操作", isPresented: $showingPackageActions, titleVisibility: .visible) {
+            .confirmationDialog("选择包操作", isPresented: $showingPackageActions, titleVisibility: .visible) {
                 if currentPlugin.ownership == .injectManager, let managedPackage, managedPackage.state == .installed {
-                    Button("更新 Package") { onManagedUpdate(managedPackage, .update) }
-                    Button("重新安装 Package") { onManagedUpdate(managedPackage, .reinstall) }
+                    Button("更新软件包") { onManagedUpdate(managedPackage, .update) }
+                    Button("重新安装软件包") { onManagedUpdate(managedPackage, .reinstall) }
                 }
                 if canRequestLocalDPKGAction {
                     Button("选择 DEB 更新") { onRequestLocalDPKG(.update) }
                     Button("选择 DEB 重装") { onRequestLocalDPKG(.reinstall) }
                 }
                 if canUninstallPackage {
-                    Button("卸载 Package", role: .destructive) { showingPackageActionConfirmation = true }
+                    Button("卸载软件包", role: .destructive) { showingPackageActionConfirmation = true }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -1267,7 +1344,7 @@ private struct PluginInventoryDetail: View {
             .confirmationDialog("确认卸载 \(currentPlugin.displayName)？", isPresented: $showingPackageActionConfirmation, titleVisibility: .visible) {
                 Button("确认卸载", role: .destructive) { Task { await store.uninstall(currentPlugin) } }
                 Button("取消", role: .cancel) {}
-            } message: { Text(currentPlugin.ownership == .injectManager ? "将依据持久化 E6 Receipt 恢复/移除 InjectManager 管理的组件，成功后才删除 E8 Managed 归属。" : "将通过 E6 DPKG 执行器卸载；InjectManager 不会直接删除 DPKG 所有的文件。") }
+            } message: { Text(currentPlugin.ownership == .injectManager ? "将移除 InjectManager 管理的插件文件；系统确认操作完成后才更新列表状态。" : "将通过系统包管理器卸载；InjectManager 不会直接删除包文件。") }
     }
 }
 
@@ -1298,7 +1375,7 @@ private struct PluginAssociationManagementView: View {
             }
             Section("扩展关联 · 可管理") {
                 if plugin.ownership == .unknown {
-                    Text("当前为 Unknown/散装组件：提交只保存本地关联记录，不代表 Filter 已扩权或 E6 已部署。")
+                    Text("当前为散装组件：提交只保存本地关联记录，不会修改注入配置。")
                         .font(.footnote).foregroundColor(.orange)
                 }
                 ForEach(candidates) { app in
@@ -1313,7 +1390,13 @@ private struct PluginAssociationManagementView: View {
                 }
                 ForEach(plugin.extendedAssociatedBundleIdentifiers.filter { id in !applications.contains(where: { $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame }) }, id: \.self) { id in
                     Button { let key = id.lowercased(); if selected.contains(key) { selected.remove(key) } else { selected.insert(key) } } label: {
-                        HStack { Image(systemName: selected.contains(id.lowercased()) ? "checkmark.square.fill" : "square").foregroundColor(.accentColor); VStack(alignment: .leading, spacing: 3) { Text("暂未扫描到的 APP").foregroundColor(.primary); Text(id).font(.caption).foregroundColor(.secondary) }; Spacer() }
+                        HStack(spacing: 10) {
+                            Image(systemName: selected.contains(id.lowercased()) ? "checkmark.square.fill" : "square").foregroundColor(.accentColor)
+                            RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.14)).frame(width: 30, height: 30)
+                                .overlay(Image(systemName: "app").font(.caption).foregroundColor(.secondary))
+                            VStack(alignment: .leading, spacing: 3) { Text("暂未扫描到的 App").foregroundColor(.primary); Text(id).font(.caption).foregroundColor(.secondary) }
+                            Spacer()
+                        }
                     }.buttonStyle(.plain)
                 }
             }
@@ -1325,12 +1408,12 @@ private struct PluginAssociationManagementView: View {
                     Task { do { try await store.replaceExtended(selected, plugin: plugin); dismiss() } catch { errorMessage = error.localizedDescription }; isSaving = false }
                 }.frame(maxWidth: .infinity).disabled(isSaving) }
                 Text(plugin.ownership == .unknown
-                     ? "Unknown/散装插件提交后只保存本地 E8 关系，不触发 E5/E6 部署。"
-                     : "扩展关系与原生 Filter 分开存储；当前 E5 仅在原始 Filter 目标范围内收敛，原始白名单外的新增 App 会保留为关联草稿。")
+                     ? "提交后仅保存本地关联记录，不会修改注入配置。"
+                     : "原生关联保持不变；保存后，当前配置支持的目标会在 App 下次启动时生效。")
                     .font(.footnote).foregroundColor(.secondary)
             }
         }
-        .navigationTitle("管理关联 APP").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("管理扩展关联").navigationBarTitleDisplayMode(.inline)
         .onAppear { selected = Set(plugin.extendedAssociatedBundleIdentifiers.map { $0.lowercased() }) }
     }
 }
@@ -1350,7 +1433,6 @@ private struct SourcesInventoryPage: View {
     @State private var repositories: [RepositoryRecord] = []
     @State private var packages: [RepositoryPackageRecord] = []
     @State private var query = ""
-    @State private var searchScope: RepositorySearchScope = .all
     @AppStorage("E9.RepositorySearchHistory.v1") private var searchHistoryJSON = "[]"
     @State private var showingEditor = false
     @State private var editingRepository: RepositoryRecord?
@@ -1361,7 +1443,12 @@ private struct SourcesInventoryPage: View {
 
     private let browsing = RepositoryBrowsingService()
     private var searchResults: [RepositoryPackageRecord] {
-        browsing.search(query: query, repositories: repositories, packages: packages, scope: searchScope)
+        browsing.search(query: query, repositories: repositories, packages: packages, scope: .all)
+    }
+    private var enabledRepositoryCount: Int { repositories.filter(\.isEnabled).count }
+    private var failedRepositoryCount: Int { repositories.filter { $0.refreshState == "failed" }.count }
+    private var latestSuccessfulRefresh: Date? {
+        repositories.filter { $0.refreshState == "verified" }.compactMap(\.lastRefresh).max()
     }
     private var searchHistory: [String] {
         (try? JSONDecoder().decode([String].self, from: Data(searchHistoryJSON.utf8))) ?? []
@@ -1376,13 +1463,24 @@ private struct SourcesInventoryPage: View {
 
     var body: some View {
         List {
-            InventorySearchField(text: $query, prompt: "搜索软件包、Package ID 或软件源")
+            InventorySearchField(text: $query, prompt: "搜索软件包名称、标识或软件源")
                 .onSubmit(rememberSearch)
             if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Section("搜索范围") {
-                    Picker("搜索范围", selection: $searchScope) {
-                        ForEach(RepositorySearchScope.allCases) { scope in Text(scope.rawValue).tag(scope) }
-                    }.pickerStyle(.segmented)
+                Section {
+                    HStack { Label("软件源库存", systemImage: "shippingbox"); Spacer(); Text("\(repositories.count)").font(.title3.monospacedDigit()) }
+                    Text("启用 \(enabledRepositoryCount) 个 · 软件包 \(packages.count) 个").font(.footnote).foregroundColor(.secondary)
+                    HStack {
+                        Text("更新失败")
+                        Spacer()
+                        Text("\(failedRepositoryCount)").foregroundColor(failedRepositoryCount > 0 ? .red : .secondary)
+                    }.font(.footnote)
+                    if let latestSuccessfulRefresh {
+                        Text("最近成功更新：\(latestSuccessfulRefresh.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                    if isRefreshingAll {
+                        HStack(spacing: 8) { ProgressView(); Text("正在更新全部软件源…").font(.footnote).foregroundColor(.secondary) }
+                    }
                 }
                 if !searchHistory.isEmpty {
                     Section("最近搜索") {
@@ -1394,35 +1492,13 @@ private struct SourcesInventoryPage: View {
                 }
             }
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Section {
-                    Picker("搜索范围", selection: $searchScope) {
-                        ForEach(RepositorySearchScope.allCases) { scope in Text(scope.rawValue).tag(scope) }
-                    }.pickerStyle(.segmented)
-                }
-                Section("远端搜索结果 · \(searchResults.count)") {
-                    if searchResults.isEmpty { Text("远端软件源中没有匹配的 Package。") }
+                Section("搜索结果 · \(searchResults.count)") {
+                    if searchResults.isEmpty { Text("没有匹配的软件包。") }
                     ForEach(searchResults) { package in
                         NavigationLink { packageDetailPage(for: package) } label: {
                             RepositoryPackageRow(package: package)
                         }
                     }
-                }
-            }
-            Section {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("软件源").font(.headline)
-                        Text("管理 APT 来源，浏览和搜索远端软件包（不代表本机已安装）").font(.caption).foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button { editingRepository = nil; showingEditor = true } label: { Image(systemName: "plus.circle.fill").font(.title2) }
-                        .accessibilityLabel("添加软件源")
-                }
-                HStack {
-                    Button { Task { await refreshAll() } } label: { Label(isRefreshingAll ? "刷新中…" : "刷新全部", systemImage: "arrow.clockwise") }
-                        .disabled(isRefreshingAll || refreshService == nil)
-                    Spacer()
-                    Text("\(repositories.count) 个来源 · \(packages.count) 个软件包").font(.caption).foregroundColor(.secondary)
                 }
             }
             if repositories.isEmpty {
@@ -1448,7 +1524,16 @@ private struct SourcesInventoryPage: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("软件源")
-        .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button { editingRepository = nil; showingEditor = true } label: { Image(systemName: "plus") } } }
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button { Task { await refreshAll() } } label: { Image(systemName: "arrow.clockwise") }
+                    .disabled(isRefreshingAll || refreshService == nil)
+                    .accessibilityLabel("刷新全部软件源")
+                Button { editingRepository = nil; showingEditor = true } label: { Image(systemName: "plus") }
+                    .accessibilityLabel("添加软件源")
+            }
+        }
+        .refreshable { await refreshAll() }
         .onAppear { Task { await load() } }
         .sheet(isPresented: $showingEditor) {
             RepositoryEditorSheet(repository: editingRepository) { saved in Task { await save(saved) } }
@@ -1488,7 +1573,7 @@ private struct SourcesInventoryPage: View {
     }
 
     private func load() async {
-        guard let catalog else { status = "E9 软件源数据库未注入。"; return }
+        guard let catalog else { status = "软件源数据库未就绪。"; return }
         do {
             repositories = try await catalog.repositories()
             var all: [RepositoryPackageRecord] = []
@@ -1819,44 +1904,55 @@ private struct RepositoryPackageDetailPage: View {
                         .frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 DetailRow(title: "名称", value: package.name ?? package.packageIdentifier)
-                DetailRow(title: "Package ID", value: package.packageIdentifier)
+                DetailRow(title: "软件包 ID", value: package.packageIdentifier)
                 DetailRow(title: "版本", value: package.version)
                 DetailRow(title: "架构", value: package.architecture)
-                DetailRow(title: "Component", value: package.component.isEmpty ? "Flat Repository" : package.component)
+                DetailRow(title: "源分类", value: package.component.isEmpty ? "单一软件源" : package.component)
                 DetailRow(title: "来源", value: package.repositoryName)
-                DetailRow(title: "Section", value: package.section ?? "未分类")
-                DetailRow(title: "远端身份", value: "\(package.repositoryID.uuidString) · \(package.sourceURL.host ?? "unknown")")
+                DetailRow(title: "分类", value: package.section ?? "未分类")
+                DetailRow(title: "下载地址", value: package.sourceURL.host ?? "未知")
                 DetailRow(title: "作者", value: package.author ?? "未知")
                 DetailRow(title: "维护者", value: package.maintainer ?? "未知")
                 DetailRow(title: "下载大小", value: ByteCountFormatter.string(fromByteCount: package.size, countStyle: .file))
                 if let installedSize = package.installedSize { DetailRow(title: "安装后大小", value: ByteCountFormatter.string(fromByteCount: installedSize * 1024, countStyle: .file)) }
-                DetailRow(title: "SHA-256", value: package.sha256)
-                DetailRow(title: "Filename", value: package.filename)
-                DetailRow(title: "Package Relationships", value: package.depends ?? "无")
-                DetailRow(title: "Homepage", value: package.homepage ?? "无")
+                DisclosureGroup("校验与包路径") {
+                    DetailRow(title: "SHA-256", value: package.sha256)
+                    DetailRow(title: "文件路径", value: package.filename)
+                    DetailRow(title: "依赖关系", value: package.depends ?? "无")
+                    DetailRow(title: "主页", value: package.homepage ?? "无")
+                }.font(.footnote)
             }
             Section("本机安装状态") {
                 if let localAssociation {
                     DetailRow(title: "状态", value: localAssociation.status.title)
                     DetailRow(title: "详情", value: localAssociation.status.detail)
-                    if !localAssociation.matchedPluginIdentifiers.isEmpty { DetailRow(title: "本机插件记录", value: localAssociation.matchedPluginIdentifiers.joined(separator: ", ")) }
                     if !localAssociation.associatedBundleIdentifiers.isEmpty { DetailRow(title: "关联 APP", value: localAssociation.associatedBundleIdentifiers.joined(separator: ", ")) }
-                    if !localAssociation.managedPackageIdentifiers.isEmpty { DetailRow(title: "Managed Package", value: localAssociation.managedPackageIdentifiers.joined(separator: ", ")) }
+                    if !localAssociation.managedPackageIdentifiers.isEmpty { DetailRow(title: "Managed 插件包", value: localAssociation.managedPackageIdentifiers.joined(separator: ", ")) }
+                    if !localAssociation.matchedPluginIdentifiers.isEmpty {
+                        DisclosureGroup("本机记录标识") {
+                            Text(localAssociation.matchedPluginIdentifiers.joined(separator: "\n"))
+                                .font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
+                        }.font(.footnote)
+                    }
                 } else {
-                    DetailRow(title: "状态", value: associationPublishStatus ?? "正在通过 E9 共享读取服务核验本机库存…")
-                    DetailRow(title: "详情", value: "关联结果尚未持久化；在核验完成前不会推断为未安装，也不会允许绕过 Managed 关联的安装操作。")
+                    DetailRow(title: "状态", value: associationPublishStatus ?? "正在核对本机库存…")
+                    DetailRow(title: "详情", value: "核对完成前不会推断为未安装，也不会绕过已有插件包关联执行安装。")
                 }
             }
             if let localAssociation, !localAssociation.matchedPlugins.isEmpty {
                 Section("已确认的本机插件") {
                         ForEach(localAssociation.matchedPlugins) { plugin in
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(plugin.displayName).font(.headline)
-                                Text(plugin.identifier).font(.caption).foregroundColor(.secondary)
-                                if let version = plugin.version { Text("插件版本：\(version)").font(.caption2).foregroundColor(.secondary) }
-                                if !plugin.componentPaths.isEmpty { Text("组件：\(plugin.componentPaths.joined(separator: ", "))").font(.caption2) }
+                                Text(plugin.displayName).font(.subheadline.weight(.semibold))
+                                if let version = plugin.version { Text("版本 \(version)").font(.caption2).foregroundColor(.secondary) }
                                 let appIDs = plugin.associatedBundleIdentifiers + plugin.extendedAssociatedBundleIdentifiers
                                 if !appIDs.isEmpty { Text("关联 APP：\(Array(Set(appIDs)).sorted().joined(separator: ", "))").font(.caption2) }
+                                if !plugin.componentPaths.isEmpty {
+                                    DisclosureGroup("组件路径（\(plugin.componentPaths.count)）") {
+                                        Text(plugin.componentPaths.joined(separator: "\n"))
+                                            .font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
+                                    }.font(.caption2)
+                                }
                             }.padding(.vertical, 3)
                         }
                 }
@@ -1867,9 +1963,9 @@ private struct RepositoryPackageDetailPage: View {
             Section("获取与安装") {
                 if managedUpdateAvailable, let matchedManagedPackage, managedUpdateWorkflow != nil {
                     Button { showingManagedUpdateConfirmation = true } label: {
-                        Label(isUpdatingManaged ? "Managed 更新中…" : "更新 Managed Package", systemImage: "arrow.triangle.2.circlepath")
+                        Label(isUpdatingManaged ? "正在更新…" : "更新 Managed 插件包", systemImage: "arrow.triangle.2.circlepath")
                     }.disabled(isUpdatingManaged)
-                    Text("仅对原始软件源、Component、Debian Package ID、Architecture 完全匹配的 Managed Package 开放。更新由 E6 替换、E8 Receipt/Manifest CAS 提交；不会交给 DPKG。当前入口只接收不完整插件 DEB；完整 DEB 在 source/job-bound E2 执行结果接入前会停止。")
+                    Text("仅在软件源、分类、包 ID 和架构完全匹配时开放；更新会保留原安装回执，不会交给系统包管理器。")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 if let downloadedURL {
@@ -1884,12 +1980,12 @@ private struct RepositoryPackageDetailPage: View {
                     if localAssociation == nil {
                         Text("本机关联尚未完成验证；安装和重新安装入口暂时关闭。").font(.caption).foregroundColor(.secondary)
                     } else if hasManagedAssociation {
-                        Text("本机匹配到 Managed Package。远端 Package 不会直接覆盖 Managed 文件；需通过 Managed Package 专用替换流程更新。").font(.caption).foregroundColor(.secondary)
+                        Text("本机已使用 Managed 方式管理此插件，不能直接覆盖安装；请使用专用更新流程。").font(.caption).foregroundColor(.secondary)
                     }
-                    Text("确认后进入 E1/E7 路由，由 Package Actions 创建/推进 InstallJob，再由 E6 DPKG Adapter 执行并复核库存。E9 只负责远端 Package 获取。")
+                    Text("确认后将检查安装包与设备环境，并按系统包安装或 Managed 安装流程执行。")
                         .font(.caption).foregroundColor(.secondary)
                     if let matchedDPKGPackage {
-                        Button("卸载本机 DPKG Package", role: .destructive) { showingUninstallConfirmation = true }
+                        Button("卸载本机软件包", role: .destructive) { showingUninstallConfirmation = true }
                             .disabled(matchedDPKGPackage.essential)
                     }
                 } else {
@@ -1904,7 +2000,7 @@ private struct RepositoryPackageDetailPage: View {
         .confirmationDialog("确认\(pendingAction == .install ? "安装" : pendingAction == .update ? "更新" : "重新安装")？", isPresented: $showingActionConfirmation, titleVisibility: .visible) {
             Button("确认执行") { if let downloadedURL { onInstall(downloadedURL, package, pendingAction) } }
             Button("取消", role: .cancel) {}
-        } message: { Text("\(package.packageIdentifier) · \(package.version) · \(package.architecture)\n操作将创建持久化 InstallJob，并按 E1/E7 路由执行。") }
+        } message: { Text("\(package.packageIdentifier) · \(package.version) · \(package.architecture)\n确认后开始安装流程。") }
         .confirmationDialog("确认更新 Managed Package？", isPresented: $showingManagedUpdateConfirmation, titleVisibility: .visible) {
             Button("确认更新") {
                 guard let managed = matchedManagedPackage, let managedUpdateWorkflow else { return }
@@ -1914,24 +2010,24 @@ private struct RepositoryPackageDetailPage: View {
                     do {
                         _ = try await managedUpdateWorkflow.update(package: managed, from: package,
                             userConfirmed: true)
-                        status = "Managed Package 更新已完成；E6 部署与 E8 Receipt 已提交。"
+                        status = "Managed 插件包更新已完成。"
                         await onManagedMutation()
                     } catch { status = error.localizedDescription }
                 }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("当前入口只接收通过 E1/E7/Managed 准入的不完整插件 DEB。完整插件 DEB 因当前 E2 只有非转换预检且没有 source/job-bound 执行结果，暂时停止，不会伪造转换失败或转交 DPKG。")
+            Text("将使用 Managed 方式更新已通过兼容性和文件归属检查的插件包。")
         }
         .confirmationDialog("确认卸载 \(package.packageIdentifier)？", isPresented: $showingUninstallConfirmation, titleVisibility: .visible) {
             Button("确认卸载", role: .destructive) { if let matchedDPKGPackage { onUninstall(matchedDPKGPackage) } }
             Button("取消", role: .cancel) {}
-        } message: { Text(matchedDPKGPackage?.essential == true ? "Essential Package 受保护，不能卸载。" : "将调用 E6 DPKG Adapter，不会由 InjectManager 直接删除软件包文件。") }
+        } message: { Text(matchedDPKGPackage?.essential == true ? "系统关键软件包受保护，不能卸载。" : "将通过系统包管理器卸载，InjectManager 不会直接删除软件包文件。") }
         .task(id: package.id) { await publishLocalAssociationIfAvailable() }
     }
     private func publishLocalAssociationIfAvailable() async {
         guard let e9CatalogPublisher, let e9ManagedIdentityReader else {
-            associationPublishStatus = "E9 共享读取或发布服务未注入；安装入口保持关闭。"
+            associationPublishStatus = "本机库存核对服务未就绪，安装入口暂时关闭。"
             return
         }
         do {
@@ -1940,7 +2036,7 @@ private struct RepositoryPackageDetailPage: View {
                 managedPackageReader: e9ManagedIdentityReader, publisher: e9CatalogPublisher,
                 revision: revision, correlationID: "e9-local-association-\(package.id)-\(revision)")
             persistedAssociation = association
-            associationPublishStatus = "本机 Package 关联已持久化。"
+            associationPublishStatus = "本机安装状态已更新。"
         } catch { associationPublishStatus = "本机关联发布失败：\(error.localizedDescription)" }
     }
     private func download() async {
@@ -1948,7 +2044,7 @@ private struct RepositoryPackageDetailPage: View {
         isDownloading = true; defer { isDownloading = false }
         do {
             downloadedURL = try await downloader.download(package, to: downloadDirectory)
-            status = "下载完成。只有通过索引声明的文件大小与 SHA-256 校验后才允许交给 E1。"
+            status = "下载完成，文件大小与 SHA-256 校验通过。"
         } catch { status = error.localizedDescription }
     }
 }
@@ -2126,8 +2222,19 @@ private struct SettingsInventoryPage: View {
             }
             Section("关于") {
                 DetailRow(title: "软件名称", value: productName)
+                DetailRow(title: "作者", value: "yifen")
                 DetailRow(title: "版本与 Build", value: "\(version) (\(build))")
                 DetailRow(title: "系统架构", value: architecture)
+                if let website = URL(string: "https://yfen.cn/InjectManager") {
+                    Link(destination: website) {
+                        HStack {
+                            Text("官网")
+                            Spacer()
+                            Text("yfen.cn/InjectManager").font(.footnote).foregroundColor(.secondary)
+                            Image(systemName: "arrow.up.right.square").foregroundColor(.secondary)
+                        }
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -2178,10 +2285,18 @@ private struct InstallJobHistoryDetail: View {
 }
 
 private func ownershipTitle(_ owner: InventoryOwnership) -> String {
-    switch owner { case .packageManager: return "DPKG Package"; case .injectManager: return "Managed Package"; case .unknown: return "Unknown · 不可管控" }
+    switch owner {
+    case .packageManager: return "DPKG"
+    case .injectManager: return "Managed"
+    case .unknown: return "本地"
+    }
 }
 private func packageKindTitle(_ kind: InventoryPackageKind) -> String {
-    switch kind { case .dpkgPackage: return "DPKG Package"; case .managedPackage: return "Managed Package"; case .looseComponent, .unknown: return "Unknown Package" }
+    switch kind {
+    case .dpkgPackage: return "DPKG 软件包"
+    case .managedPackage: return "Managed 插件包"
+    case .looseComponent, .unknown: return "本地组件"
+    }
 }
 private struct DetailRow: View {
     let title: String; let value: String

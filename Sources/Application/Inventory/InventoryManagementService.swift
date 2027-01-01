@@ -227,15 +227,21 @@ public struct InventoryManagementService: Sendable {
         let persistedPlugins = try await repository.plugins()
         let managedPlugins = persistedPlugins.filter { $0.managedPackageIdentifier != nil }
         let managedIDs = Set(managedPlugins.map { $0.identifier.lowercased() })
-        let managedPaths = Set(managedPlugins.flatMap { $0.components.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path } })
+        let canonicalPath: (String) -> String = {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        let managedPaths = Set(managedPlugins.flatMap { $0.components.map { canonicalPath($0.path) } })
+        let packageOwnedPaths = Set(scannedPlugins.plugins
+            .filter { $0.ownership != .unknown }
+            .flatMap { $0.components.map { canonicalPath($0.path) } })
         var suppressedManagedDuplicates = 0
         let filteredScannedPlugins = scannedPlugins.plugins.filter { plugin in
             if managedIDs.contains(plugin.identifier.lowercased()) { return false }
             guard plugin.ownership == .unknown else { return true }
-            let paths = Set(plugin.components.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path })
-            let overlapsManaged = !paths.isDisjoint(with: managedPaths)
-            if overlapsManaged { suppressedManagedDuplicates += 1 }
-            return !overlapsManaged
+            let paths = Set(plugin.components.map { canonicalPath($0.path) })
+            let overlapsCanonicalOwner = !paths.isDisjoint(with: managedPaths) || !paths.isDisjoint(with: packageOwnedPaths)
+            if overlapsCanonicalOwner { suppressedManagedDuplicates += 1 }
+            return !overlapsCanonicalOwner
         }
         let mergedPlugins = filteredScannedPlugins + managedPlugins
         // Inventory list scanning is identity/ownership discovery only. Deep Mach-O,
@@ -246,7 +252,7 @@ public struct InventoryManagementService: Sendable {
         try Task.checkCancellation()
         var warnings = apps.metadata.warnings + scannedPlugins.metadata.warnings + dpkgPackages.metadata.warnings
         if suppressedManagedDuplicates > 0 {
-            warnings.append("已将 \(suppressedManagedDuplicates) 个与 Receipt-backed Managed Package 路径重叠的未知散装扫描记录并入 E8 正式插件身份，避免重复库存。")
+            warnings.append("已合并 \(suppressedManagedDuplicates) 个与 DPKG 或 Managed 软件包路径重复的本地组件记录。")
         }
         // Aggregate authority is true only when every required source is authoritative.
         // Per-source authority remains available on each InventoryScanMetadata.

@@ -5,7 +5,7 @@ import Foundation
 public struct DpkgPluginInventoryScanner: PluginInventoryScanning {
     private let dpkgRoots: [String]
     private let injectionRoots: [String]
-    public init(dpkgRoots: [String] = ["/var/lib/dpkg", "/Library/dpkg"], injectionRoots: [String] = ["/usr/lib/TweakInject", "/Library/MobileSubstrate/DynamicLibraries", "/Library/Substitute/DynamicLibraries"]) {
+    public init(dpkgRoots: [String] = ["/var/lib/dpkg", "/Library/dpkg"], injectionRoots: [String] = ["/usr/lib/TweakInject", "/Library/MobileSubstrate/DynamicLibraries", "/Library/Substitute/DynamicLibraries", "/Library/TweakInject/Tweaks/DynamicLibraries"]) {
         self.dpkgRoots = dpkgRoots; self.injectionRoots = injectionRoots
     }
     public func scan(environment: DeviceEnvironmentSnapshot) async throws -> PluginInventoryScan {
@@ -37,6 +37,7 @@ public struct DpkgPluginInventoryScanner: PluginInventoryScanning {
         let injectionRoots = configuredInjection.map(map).filter { !$0.isEmpty }.map(canonicalMappedRoot)
         let dpkgRoots = configuredDPKG.map(map).filter { !$0.isEmpty }.map(canonicalMappedRoot)
         var warnings: [String] = []
+        var missingListPackages: [String] = []
         var readableDB = false
         var plugins: [InventoryPlugin] = []
         var claimed = Set<String>()
@@ -118,7 +119,7 @@ public struct DpkgPluginInventoryScanner: PluginInventoryScanning {
                     }
                 }
                 guard let listPath, let list = listText else {
-                    warnings.append("已安装软件包 \(package) 缺少可读取的 .list 清单，不能确认组件归属。")
+                    missingListPackages.append(package)
                     continue
                 }
                 var components: [InventoryComponent] = []
@@ -129,11 +130,13 @@ public struct DpkgPluginInventoryScanner: PluginInventoryScanning {
                 for rawSlice in listedPaths.prefix(200_000) {
                     if Task.isCancelled { warnings.append("插件扫描已取消；本轮结果不完整。"); break }
                     let raw = String(rawSlice)
-                    guard raw.hasPrefix("/"), !raw.contains("/../"), !raw.contains("\\") else { continue }
+                    guard !raw.contains("/../"), !raw.contains("\\") else { continue }
+                    let logicalPath = normalizedPackagePath(raw, root: root, environment: environment)
                     // Most dpkg payload paths are unrelated to injection. Reject them
                     // before RootHide translation and filesystem metadata lookups.
-                    guard configuredInjection.contains(where: { raw == $0 || raw.hasPrefix($0 + "/") }) else { continue }
-                    let path = map(raw)
+                    guard configuredInjection.contains(where: { logicalPath == $0 || logicalPath.hasPrefix($0 + "/") }) else { continue }
+                    let mappedPath = map(logicalPath)
+                    let path = URL(fileURLWithPath: mappedPath).resolvingSymlinksInPath().standardizedFileURL.path
                     guard injectionRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }), fm.fileExists(atPath: path) else { continue }
                     if let component = describe(path) {
                         components.append(component); claimed.insert(path)
@@ -147,6 +150,10 @@ public struct DpkgPluginInventoryScanner: PluginInventoryScanning {
                     associatedBundleIdentifiers: nativeBundleIDs(in: components), isVerified: true,
                     author: fields["Author"], maintainer: fields["Maintainer"], sourceName: fields["Source"], packageDatabaseRoot: dbRoot))
             }
+        }
+        if !missingListPackages.isEmpty {
+            let preview = missingListPackages.prefix(5).joined(separator: ", ")
+            warnings.append("\(missingListPackages.count) 个已安装软件包缺少可读取的文件清单，不能确认组件归属：\(preview)")
         }
         if !readableDB { warnings.append("没有读取到可解析的 dpkg status 数据库；散装组件归属将保持未知。") }
         // Reconcile a same-basename Filter plist with each discovered dylib. A
@@ -222,6 +229,45 @@ public struct DpkgPluginInventoryScanner: PluginInventoryScanning {
         guard bootstrapPrefixes.contains(where: { logical.hasPrefix($0) }) else { return logical }
         return normalizedRoot + logical
     }
+
+    /// dpkg manifests may contain rootful paths, rootless `/var/jb` paths, relative
+    /// `./` entries, or an already physical random RootHide jbroot prefix. Normalize
+    /// all of them to the bootstrap-relative logical path used by injection roots.
+    static func normalizedPackagePath(_ raw: String, root: String, environment: DeviceEnvironmentKind) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("./") { value = String(value.dropFirst(1)) }
+        if !value.hasPrefix("/") { value = "/" + value }
+        value = URL(fileURLWithPath: value).standardizedFileURL.path
+
+        for prefix in ["/private/var/jb", "/var/jb"] {
+            if value == prefix { return "/" }
+            if value.hasPrefix(prefix + "/") {
+                value = String(value.dropFirst(prefix.count))
+                if value.isEmpty { value = "/" }
+            }
+        }
+
+        let standardizedRoot = URL(fileURLWithPath: root).standardizedFileURL.path
+        let resolvedRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL.path
+        var rootAliases = Set([standardizedRoot, resolvedRoot])
+        for alias in [standardizedRoot, resolvedRoot] where alias.hasPrefix("/private/var/") || alias.hasPrefix("/var/") {
+            if alias.hasPrefix("/private/var/") {
+                rootAliases.insert("/var/" + alias.dropFirst("/private/var/".count))
+            } else if alias.hasPrefix("/var/") {
+                rootAliases.insert("/private/var/" + alias.dropFirst("/var/".count))
+            }
+        }
+        for normalizedRoot in rootAliases where normalizedRoot != "/" {
+            if value == normalizedRoot { return "/" }
+            if value.hasPrefix(normalizedRoot + "/") {
+                value = String(value.dropFirst(normalizedRoot.count))
+                if value.isEmpty { value = "/" }
+                break
+            }
+        }
+        return value
+    }
+
     private static func parseDeb822(_ text: String) -> [[String: String]] {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         var records: [[String: String]] = []; var current: [String: String] = [:]; var last: String?

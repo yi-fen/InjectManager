@@ -594,6 +594,7 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
                     Self.bind(plugin.identifier, a, 1); Self.bind(bundleID, a, 2); try Self.step(db, a)
                 }
             }
+            try mergeSupersededUnknownPlugins(db, records: records)
             if metadata.isComplete {
                 try deleteStalePlugins(db, currentIdentifiers: Set(records.map { $0.identifier }))
             }
@@ -1449,6 +1450,91 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
         }
         return (native, extended)
     }
+    /// Replace path-derived Unknown identities once the same on-disk component has
+    /// an authoritative DPKG/Managed owner. User relations and per-app switches are
+    /// carried to the stable package identity before the old row is removed.
+    private func mergeSupersededUnknownPlugins(_ db: OpaquePointer, records: [InventoryPlugin]) throws {
+        var migration: [String: String] = [:]
+        var conflictedOldIDs = Set<String>()
+        let candidates = try Self.prepare(db, """
+            SELECT DISTINCT c.plugin_id
+            FROM inventory_plugin_components c
+            JOIN inventory_plugins p ON p.plugin_id = c.plugin_id
+            WHERE c.component_path = ?
+              AND c.plugin_id <> ?
+              AND p.ownership = 'unknown'
+              AND IFNULL(p.package_id, '') = '';
+            """)
+        defer { sqlite3_finalize(candidates) }
+
+        for plugin in records where plugin.ownership != .unknown {
+            for component in plugin.components {
+                let canonical = URL(fileURLWithPath: component.path).standardizedFileURL.path
+                var aliases = Set([canonical])
+                if canonical.hasPrefix("/private/var/") {
+                    aliases.insert("/var/" + canonical.dropFirst("/private/var/".count))
+                } else if canonical.hasPrefix("/var/") {
+                    aliases.insert("/private/var/" + canonical.dropFirst("/var/".count))
+                }
+                for path in aliases {
+                    sqlite3_reset(candidates); sqlite3_clear_bindings(candidates)
+                    Self.bind(path, candidates, 1); Self.bind(plugin.identifier, candidates, 2)
+                    while sqlite3_step(candidates) == SQLITE_ROW {
+                        guard let oldID = Self.text(candidates, 0) else { continue }
+                        if conflictedOldIDs.contains(oldID) { continue }
+                        if let existing = migration[oldID], existing != plugin.identifier {
+                            migration.removeValue(forKey: oldID)
+                            conflictedOldIDs.insert(oldID)
+                        } else {
+                            migration[oldID] = plugin.identifier
+                        }
+                    }
+                }
+            }
+        }
+
+        for (oldID, newID) in migration {
+            let copyRelations = try Self.prepare(db, """
+                INSERT OR IGNORE INTO inventory_plugin_relations(plugin_id,bundle_id,relation_kind)
+                SELECT ?, bundle_id, 'extended'
+                FROM inventory_plugin_relations
+                WHERE plugin_id=? AND relation_kind='extended';
+                """)
+            defer { sqlite3_finalize(copyRelations) }
+            Self.bind(newID, copyRelations, 1); Self.bind(oldID, copyRelations, 2)
+            try Self.step(db, copyRelations)
+
+            let copyAppSettings = try Self.prepare(db, """
+                INSERT OR IGNORE INTO application_plugin_settings(plugin_id,bundle_id,enabled,updated_at)
+                SELECT ?, bundle_id, enabled, updated_at
+                FROM application_plugin_settings WHERE plugin_id=?;
+                """)
+            defer { sqlite3_finalize(copyAppSettings) }
+            Self.bind(newID, copyAppSettings, 1); Self.bind(oldID, copyAppSettings, 2)
+            try Self.step(db, copyAppSettings)
+
+            let copyGlobalSetting = try Self.prepare(db, """
+                INSERT OR IGNORE INTO plugin_injection_settings(plugin_id,global_enabled,updated_at)
+                SELECT ?, global_enabled, updated_at
+                FROM plugin_injection_settings WHERE plugin_id=?;
+                """)
+            defer { sqlite3_finalize(copyGlobalSetting) }
+            Self.bind(newID, copyGlobalSetting, 1); Self.bind(oldID, copyGlobalSetting, 2)
+            try Self.step(db, copyGlobalSetting)
+
+            for table in ["inventory_plugin_components", "inventory_plugin_relations",
+                          "inventory_plugin_associations", "application_plugin_settings",
+                          "plugin_injection_settings"] {
+                let delete = try Self.prepare(db, "DELETE FROM \(table) WHERE plugin_id=?;")
+                defer { sqlite3_finalize(delete) }
+                Self.bind(oldID, delete, 1); try Self.step(db, delete)
+            }
+            let deletePlugin = try Self.prepare(db, "DELETE FROM inventory_plugins WHERE plugin_id=? AND ownership='unknown';")
+            defer { sqlite3_finalize(deletePlugin) }
+            Self.bind(oldID, deletePlugin, 1); try Self.step(db, deletePlugin)
+        }
+    }
+
     private func deleteStalePlugins(_ db: OpaquePointer, currentIdentifiers: Set<String>) throws {
         let stale = try Self.prepare(db, "SELECT plugin_id FROM inventory_plugins;")
         defer { sqlite3_finalize(stale) }
