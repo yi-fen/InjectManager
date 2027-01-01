@@ -368,12 +368,19 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
                 try replaceApplications(in: stagedHandle, records: batch.applications, metadata: batch.applicationMetadata)
             }
             try Task.checkCancellation()
-            if batch.pluginMetadata.isAuthoritative {
-                try replacePlugins(in: stagedHandle, records: batch.plugins, metadata: batch.pluginMetadata)
-            }
-            try Task.checkCancellation()
+            // Commit DPKG identity before plugin reconciliation so same-scan external
+            // uninstall/config-file evidence is visible to missing-code pruning.
             if batch.dpkgMetadata.isAuthoritative {
                 try replaceDPKGPackages(in: stagedHandle, records: batch.dpkgPackages, metadata: batch.dpkgMetadata)
+            }
+            try Task.checkCancellation()
+            if batch.pluginMetadata.isAuthoritative {
+                try replacePlugins(
+                    in: stagedHandle,
+                    records: batch.plugins,
+                    metadata: batch.pluginMetadata,
+                    packageRemovalEvidenceAuthoritative: batch.dpkgMetadata.isAuthoritative
+                )
             }
             try Task.checkCancellation()
             let reconciliation = managedPackageProjectionOnly
@@ -541,10 +548,15 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
 
         public func replacePlugins(_ records: [InventoryPlugin], metadata: InventoryScanMetadata) async throws {
         let db = try requireDB()
-        try replacePlugins(in: db, records: records, metadata: metadata)
+        try replacePlugins(in: db, records: records, metadata: metadata, packageRemovalEvidenceAuthoritative: true)
     }
 
-    private func replacePlugins(in db: OpaquePointer, records: [InventoryPlugin], metadata: InventoryScanMetadata) throws {
+    private func replacePlugins(
+        in db: OpaquePointer,
+        records: [InventoryPlugin],
+        metadata: InventoryScanMetadata,
+        packageRemovalEvidenceAuthoritative: Bool
+    ) throws {
         try Self.begin(db)
         do {
             let sql = "INSERT INTO inventory_plugins(plugin_id,display_name,package_id,version,architecture,package_status,ownership,package_kind,is_verified,updated_at,author,maintainer,source_name,package_database_root,package_group_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET display_name=excluded.display_name,package_id=excluded.package_id,version=excluded.version,architecture=excluded.architecture,package_status=excluded.package_status,ownership=excluded.ownership,package_kind=excluded.package_kind,is_verified=excluded.is_verified,updated_at=excluded.updated_at,author=excluded.author,maintainer=excluded.maintainer,source_name=excluded.source_name,package_database_root=excluded.package_database_root,package_group_id=excluded.package_group_id;"
@@ -598,7 +610,10 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
             // Global stale deletion is gated on a complete scan. Exact ENOENT evidence plus
             // an Unknown identity or authoritative DPKG removal is strong enough to prune a
             // code-component row even when unrelated scan warnings make the broader scan incomplete.
-            try deleteConfirmedMissingUninstalledCodePlugins(db)
+            try deleteConfirmedMissingUninstalledCodePlugins(
+                db,
+                packageRemovalEvidenceAuthoritative: packageRemovalEvidenceAuthoritative
+            )
             if metadata.isComplete {
                 try deleteStalePlugins(db, currentIdentifiers: Set(records.map { $0.identifier }))
             }
@@ -1544,12 +1559,18 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
     /// 1. path-derived Unknown loose plugins without a package identity;
     /// 2. DPKG plugins whose package is authoritatively absent/config-only in E8.
     /// Permission, I/O, symlink-resolution failures and residual code files retain the row.
-    private func deleteConfirmedMissingUninstalledCodePlugins(_ db: OpaquePointer) throws {
+    private func deleteConfirmedMissingUninstalledCodePlugins(
+        _ db: OpaquePointer,
+        packageRemovalEvidenceAuthoritative: Bool
+    ) throws {
         func absentPackagePredicate(_ pluginQualifier: String) -> String {
             let identityMatch = """
                 d.package_id = \(pluginQualifier).package_id
                 AND COALESCE(d.package_database_root, '') = COALESCE(\(pluginQualifier).package_database_root, '')
-                AND COALESCE(d.architecture, '') = COALESCE(\(pluginQualifier).architecture, '')
+                AND (
+                    COALESCE(\(pluginQualifier).architecture, '') = ''
+                    OR COALESCE(d.architecture, '') = COALESCE(\(pluginQualifier).architecture, '')
+                )
                 """
             return """
             (
@@ -1576,7 +1597,7 @@ public actor SQLiteInventoryRepository: InventoryRepository, FilterPolicyPersist
                     (p.ownership = 'unknown' AND IFNULL(p.package_id, '') = '')
                  OR (p.ownership = 'packageManager'
                      AND IFNULL(p.package_id, '') <> ''
-                     AND \(absentPackagePredicate("p")))
+                     AND \(packageRemovalEvidenceAuthoritative ? absentPackagePredicate("p") : "0"))
               );
             """)
         defer { sqlite3_finalize(query) }

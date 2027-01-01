@@ -1,4 +1,4 @@
-name: InjectManager Build144 Roothide DEB
+name: InjectManager Build144 dual-environment DEB
 
 on:
   workflow_dispatch:
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        jailbreak_environment: [roothide]
+        jailbreak_environment: [rootless, roothide]
     env:
       PACKAGE_MODE: ${{ matrix.jailbreak_environment }}
       PRODUCT_VERSION: 0.1.44
@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install build tools
-        run: brew install xcodegen ldid dpkg
+        run: brew install xcodegen ldid dpkg zstd xz
 
       - name: Install matching Theos toolchain
         shell: bash
@@ -67,6 +67,16 @@ jobs:
             echo "Swift=$(swift --version | head -1)"
           } > Artifacts/build-metadata.txt
 
+      - name: Run DEB packaging contract tests
+        run: Build/Tests/test-deb-validator.sh
+
+      - name: Run Swift package tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LIBRARY_PATH="$(brew --prefix zstd)/lib:$(brew --prefix xz)/lib:${LIBRARY_PATH:-}"
+          swift test --jobs 2
+
       - name: Build static archive compression libraries
         run: Build/Scripts/build-archive-deps-ios.sh
 
@@ -95,19 +105,19 @@ jobs:
       - name: Sign app Mach-O binaries for selected scheme
         run: Build/Scripts/sign-app-ldid.sh "$APP_PATH" "$PACKAGE_MODE"
 
-      - name: Prepare DEB package layout
+      - name: Prepare Theos package layout
         run: Build/Scripts/prepare-theos-package.sh "$APP_PATH" "$PACKAGE_MODE"
 
-      - name: Build selected DEB
+      - name: Build selected DEB with Theos
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf packages
-          mkdir -p packages Artifacts
-          PACKAGE_ARCH="$([[ "$PACKAGE_MODE" == "roothide" ]] && echo iphoneos-arm64e || echo iphoneos-arm64)"
-          DEB="packages/${PACKAGE_ID}_${PRODUCT_VERSION}-${PRODUCT_BUILD}_${PACKAGE_ARCH}.deb"
-          dpkg-deb --build --root-owner-group Build/Packaging/layout "$DEB"
-          [[ -f "$DEB" ]]
+          rm -rf .theos packages
+          THEOS_PACKAGE_SCHEME="$PACKAGE_MODE" make clean stage FINALPACKAGE=1
+          THEOS_PACKAGE_SCHEME="$PACKAGE_MODE" make package FINALPACKAGE=1
+          DEB="$(find "packages/$PACKAGE_MODE" -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          [[ -n "$DEB" && -f "$DEB" ]]
+          mkdir -p Artifacts
           PACKAGE_FILE="Artifacts/InjectManager_${PRODUCT_VERSION}-${PRODUCT_BUILD}_${PACKAGE_MODE}.deb"
           cp "$DEB" "$PACKAGE_FILE"
           dpkg-deb --info "$PACKAGE_FILE"
