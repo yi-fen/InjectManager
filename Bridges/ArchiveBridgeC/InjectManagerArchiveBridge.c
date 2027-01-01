@@ -119,14 +119,27 @@ static int im_stat_stable(const struct stat *a, const struct stat *b) {
 #endif
 }
 static int im_copy_fd_to_path(int source_fd, const char *destination, size_t maximum) {
+    enum { copy_chunk_size = 128 * 1024 };
     struct stat before, after;
     if (fstat(source_fd, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size < 0 ||
         (uint64_t)before.st_size > (uint64_t)maximum) return -70;
+
+    /* This runs on Swift concurrency worker threads with a small stack. Do not
+     * place a large copy buffer in this function's stack frame. */
+    uint8_t *buffer = (uint8_t *)malloc(copy_chunk_size);
+    if (!buffer) return -90;
+
     int out = open(destination, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600);
-    if (out < 0) return -71;
-    int rc = 0; uint8_t buffer[1024*1024]; uint64_t copied = 0;
+    if (out < 0) {
+        free(buffer);
+        return -71;
+    }
+
+    int rc = 0;
+    uint64_t copied = 0;
     while (copied < (uint64_t)before.st_size) {
-        size_t want = (size_t)(((uint64_t)before.st_size - copied) > sizeof(buffer) ? sizeof(buffer) : ((uint64_t)before.st_size - copied));
+        uint64_t remaining = (uint64_t)before.st_size - copied;
+        size_t want = remaining > copy_chunk_size ? copy_chunk_size : (size_t)remaining;
         ssize_t n = read(source_fd, buffer, want);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { rc = -72; break; }
@@ -146,6 +159,7 @@ static int im_copy_fd_to_path(int source_fd, const char *destination, size_t max
     if (!rc && fsync(out) != 0) rc = -76;
     if (close(out) != 0 && !rc) rc = -77;
     if (rc) unlink(destination);
+    free(buffer);
     return rc;
 }
 int im_copy_regular_file_nofollow(const char *source, const char *destination, size_t maximum) {

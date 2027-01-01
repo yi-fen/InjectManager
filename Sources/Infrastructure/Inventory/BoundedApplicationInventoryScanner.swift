@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(ObjectiveC)
+#if canImport(ObjectiveC) && canImport(Darwin)
 import ObjectiveC
 #endif
 
@@ -148,9 +148,11 @@ public struct BoundedApplicationInventoryScanner: ApplicationInventoryScanning {
               let bundleID = info["CFBundleIdentifier"] as? String, validBundleID(bundleID) else {
             warnings.append("忽略无效或无法读取 Info.plist 的应用目录：\(url.path)"); return
         }
-        // Fast inventory path: LaunchServices normally supplies the localized display name.
-        // Without it, use the already-read Info.plist rather than reading every lproj file.
-        let localized = preferredDisplayName
+        // Prefer the bundle's own preferred-language InfoPlist.strings. LaunchServices is
+        // a useful fallback, but its private proxy can expose the base development name on
+        // some RootHide/iOS 17 containers (for example Amap instead of 高德地图).
+        let localized = Self.localizedBundleDisplayName(bundleURL: url)
+            ?? preferredDisplayName
             ?? (info["CFBundleDisplayName"] as? String)
             ?? (info["CFBundleName"] as? String)
             ?? (info["CFBundleExecutable"] as? String)
@@ -174,6 +176,75 @@ public struct BoundedApplicationInventoryScanner: ApplicationInventoryScanning {
             if rank(record) > rank(old) { records[key] = record }
         } else { records[key] = record }
     }
+    private static func localizedBundleDisplayName(bundleURL: URL) -> String? {
+        for language in Locale.preferredLanguages.prefix(8) {
+            for lproj in lprojCandidates(forPreferredLanguage: language) {
+                let stringsURL = bundleURL
+                    .appendingPathComponent("\(lproj).lproj", isDirectory: true)
+                    .appendingPathComponent("InfoPlist.strings")
+                guard let data = try? DurablePOSIXFile.readInventoryArtifact(stringsURL, maximumBytes: 1024 * 1024),
+                      let strings = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+                    continue
+                }
+                for key in ["CFBundleDisplayName", "CFBundleName"] {
+                    let value = (strings[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let value, !value.isEmpty { return value }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func lprojCandidates(forPreferredLanguage language: String) -> [String] {
+        let normalized = language.replacingOccurrences(of: "_", with: "-").lowercased()
+        let parts = normalized.split(separator: "-").map(String.init)
+        guard let languageCode = parts.first, !languageCode.isEmpty else { return [] }
+
+        let scriptCode: String?
+        if let script = parts.first(where: { $0.count == 4 }) {
+            scriptCode = script.prefix(1).uppercased() + script.dropFirst().lowercased()
+        } else {
+            scriptCode = nil
+        }
+        let regionCode = parts.first { part in
+            part.count == 2 || (part.count == 3 && part.allSatisfy { $0.isLetter })
+        }?.uppercased()
+
+        var candidates: [String] = []
+        func append(_ value: String) {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !candidates.contains(trimmed) { candidates.append(trimmed) }
+        }
+
+        if languageCode == "zh" {
+            let traditionalRegions: Set<String> = ["TW", "HK", "MO"]
+            if scriptCode == "Hant" || regionCode.map(traditionalRegions.contains) == true {
+                append("zh-Hant-\(regionCode ?? "TW")")
+                append("zh-Hant")
+                append("zh_\(regionCode ?? "TW")")
+                if regionCode == "HK" { append("zh-HK") }
+                if regionCode == "MO" { append("zh-MO") }
+                append("zh_TW")
+            } else {
+                append("zh-Hans-\(regionCode ?? "CN")")
+                append("zh-Hans")
+                append("zh_\(regionCode ?? "CN")")
+                append("zh_CN")
+            }
+        }
+
+        if let scriptCode {
+            if let regionCode { append("\(languageCode)-\(scriptCode)-\(regionCode)") }
+            append("\(languageCode)-\(scriptCode)")
+        }
+        if let regionCode {
+            append("\(languageCode)-\(regionCode)")
+            append("\(languageCode)_\(regionCode)")
+        }
+        append(languageCode)
+        return candidates
+    }
+
     private static func iconReference(in info: [String: Any], bundleURL: URL) -> (path: String?, assetName: String?) {
         var assetName = (info["CFBundleIconName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         var iconNames: [String] = []
@@ -258,8 +329,10 @@ private enum LaunchServicesApplicationCatalog {
         let localizedName: String?
     }
 
+    #if canImport(ObjectiveC) && canImport(Darwin)
     private typealias ClassObjectFunction = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
     private typealias InstanceObjectFunction = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
+    #endif
 
     static func applications() -> [Item] {
         #if canImport(ObjectiveC) && canImport(Darwin)

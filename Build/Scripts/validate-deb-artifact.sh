@@ -5,8 +5,8 @@ MODE="${2:?missing mode}"
 APP_BINARY="${3:?missing app binary}"
 ENTITLEMENTS="${4:?missing extracted entitlements}"
 PACKAGE_ID="cn.yfen.injectmanager"
-VERSION="0.1.39-139"
-BUILD="139"
+VERSION="0.1.40-140"
+BUILD="140"
 
 for tool in dpkg-deb python3; do command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 10; }; done
 [[ -f "$DEB" && -f "$APP_BINARY" && -f "$ENTITLEMENTS" ]] || { echo 'Missing DEB, app binary, or entitlement plist.' >&2; exit 11; }
@@ -44,15 +44,12 @@ with open(path, 'rb') as f:
 required = (
     'platform-application',
     'com.apple.private.security.no-sandbox',
+    'com.apple.private.persona-mgmt',
     'com.apple.private.security.storage.AppBundles',
     'com.apple.private.security.storage.AppDataContainers',
 )
 missing = [key for key in required if ent.get(key) is not True]
 if missing:
     raise SystemExit('Missing/false required entitlements: ' + ', '.join(missing))
-if mode == 'rootless' and ent.get('com.apple.private.persona-mgmt') is not True:
-    raise SystemExit('Rootless entitlement profile lacks com.apple.private.persona-mgmt')
-if mode == 'roothide' and 'com.apple.private.persona-mgmt' in ent:
-    raise SystemExit('RootHide profile unexpectedly includes Rootless-specific persona-mgmt entitlement')
 PY
 printf 'Validated Build%s %s package: %s (%s)\n' "$BUILD" "$MODE" "$DEB" "$EXPECTED_ARCH"

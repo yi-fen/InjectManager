@@ -570,7 +570,13 @@ public enum Persona99WorkerEntrypoint {
                 }
             }
         }
-        guard spawned == 0 else { throw FileMutationError.privilegeUnavailable("无法启动 Persona99 Worker（\(spawned)）。") }
+        guard spawned == 0 else {
+            let reason = String(cString: strerror(spawned))
+            let entitlementHint = spawned == EPERM
+                ? "；请确认 DEB 使用对应 scheme 的签名模板，且 ldid 实际嵌入 com.apple.private.persona-mgmt"
+                : ""
+            throw FileMutationError.privilegeUnavailable("无法启动 Persona99 Worker（\(spawned) \(reason)）\(entitlementHint)。")
+        }
         let workerBudget: UInt64 = operation == "command" ? 310_000_000_000 : 300_000_000_000
         let deadline = DispatchTime.now().uptimeNanoseconds + workerBudget
         var status: Int32 = 0

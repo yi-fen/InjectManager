@@ -18,6 +18,7 @@ cat > "$TMP/entitlements.plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>platform-application</key><true/>
 <key>com.apple.private.security.no-sandbox</key><true/>
+<key>com.apple.private.persona-mgmt</key><true/>
 <key>com.apple.private.security.storage.AppBundles</key><true/>
 <key>com.apple.private.security.storage.AppDataContainers</key><true/>
 </dict></plist>
@@ -38,11 +39,11 @@ for mode in rootless roothide; do
   cp "$TMP/fake-macho" "$appdir/InjectManager"
   cat > "$pkgroot/DEBIAN/control" <<CONTROL
 Package: cn.yfen.injectmanager
-Version: 0.1.39-139
+Version: 0.1.40-140
 Architecture: $arch
-Description: Build139 validator fixture
+Description: Build140 validator fixture
 Maintainer: InjectManager Project
-X-InjectManager-Build: 139
+X-InjectManager-Build: 140
 CONTROL
   dpkg-deb --build --root-owner-group "$pkgroot" "$TMP/$mode.deb" >/dev/null
   LIPO="$TMP/bin/lipo" "$VALIDATOR" "$TMP/$mode.deb" "$mode" "$appdir/InjectManager" "$ent"
@@ -54,4 +55,4 @@ dpkg-deb --build --root-owner-group "$TMP/roothide" "$TMP/wrong-arch.deb" >/dev/
 if LIPO="$TMP/bin/lipo" "$VALIDATOR" "$TMP/wrong-arch.deb" roothide "$TMP/roothide/Applications/InjectManager.app/InjectManager" "$TMP/entitlements.plist" >/dev/null 2>&1; then
   echo 'Negative test failed: wrong architecture was accepted.' >&2; exit 1
 fi
-echo 'Build139 DEB validator integration tests passed (2 positive, 1 negative).'
+echo 'Build140 DEB validator integration tests passed (2 positive, 1 negative).'

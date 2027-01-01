@@ -28,7 +28,5 @@ SIGNED_ENTITLEMENTS="${RUNNER_TEMP:-/tmp}/injectmanager-entitlements.plist"
 /usr/libexec/PlistBuddy -c 'Print :com.apple.private.security.no-sandbox' "$SIGNED_ENTITLEMENTS" >/dev/null
 /usr/libexec/PlistBuddy -c 'Print :com.apple.private.security.storage.AppBundles' "$SIGNED_ENTITLEMENTS" >/dev/null
 /usr/libexec/PlistBuddy -c 'Print :com.apple.private.security.storage.AppDataContainers' "$SIGNED_ENTITLEMENTS" >/dev/null
-if [[ "$MODE" == "rootless" ]]; then
-  /usr/libexec/PlistBuddy -c 'Print :com.apple.private.persona-mgmt' "$SIGNED_ENTITLEMENTS" >/dev/null
-fi
+/usr/libexec/PlistBuddy -c 'Print :com.apple.private.persona-mgmt' "$SIGNED_ENTITLEMENTS" >/dev/null
 printf 'Signed %s Mach-O file(s) for %s.\n' "$COUNT" "$MODE"
