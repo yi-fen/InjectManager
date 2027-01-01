@@ -1060,9 +1060,15 @@ private struct PluginsInventoryPage: View {
         }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
     private func associatedApps(for group: PackagePluginGroup) -> [InventoryApplication] {
-        let ids = Set(group.plugins.flatMap { plugin in store.applications(for: plugin).map(\.bundleIdentifier.lowercased()) })
-        return ids.compactMap { id in store.applications.first { $0.bundleIdentifier.lowercased() == id } }
-            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        var seenBundleIDs = Set<String>()
+        let associatedApplications = group.plugins
+            .flatMap { plugin in store.applications(for: plugin) }
+            .filter { application in
+                seenBundleIDs.insert(application.bundleIdentifier.lowercased()).inserted
+            }
+        return associatedApplications.sorted {
+            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
     }
     private func componentSummary(ownership: InventoryOwnership, pluginCount: Int, componentCount: Int) -> String {
         switch ownership {
